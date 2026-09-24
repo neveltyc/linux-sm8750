@@ -161,6 +161,8 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
 	bool codec_sysclk_set = data->priv->codec_sysclk_set;
 	bool mi2s_bclk_enable = data->priv->mi2s_bclk_enable;
 	int bclk_freq;
+	unsigned int cpu_fmt = (rtd->dai_link->dai_fmt & ~SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) |
+		SND_SOC_DAIFMT_BP_FP;
 	int ret;
 	int i;
 
@@ -180,7 +182,7 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
 	if (!cpu_cfg.slots)
 		return 0;
 
-	ret = snd_soc_dai_set_fmt(cpu_dai, SND_SOC_DAIFMT_BP_FP);
+	ret = snd_soc_dai_set_fmt(cpu_dai, cpu_fmt);
 	if (ret && ret != -ENOTSUPP)
 		return ret;
 
@@ -318,8 +320,7 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 		break;
 	}
 
-
-	return 0;
+	return qcom_snd_be_hw_params_fixup(rtd, params);
 }
 
 static int nord_snd_init(struct snd_soc_pcm_runtime *rtd)
@@ -363,6 +364,8 @@ static int sc8280xp_snd_hw_params(struct snd_pcm_substream *substream,
 	bool mi2s_mclk_enable = data->priv->mi2s_mclk_enable;
 	bool mi2s_bclk_enable = data->priv->mi2s_bclk_enable;
 	int mclk_freq;
+	unsigned int cpu_fmt = (rtd->dai_link->dai_fmt & ~SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) |
+		SND_SOC_DAIFMT_BP_FP;
 	int bclk_freq = sc8280xp_get_bclk_freq(params);
 	int ret;
 
@@ -382,11 +385,11 @@ static int sc8280xp_snd_hw_params(struct snd_pcm_substream *substream,
 	case SENARY_MI2S_RX ... SENARY_MI2S_TX:
 	case LPI_MI2S_RX_0 ... LPI_MI2S_TX_4:
 	case AIF_MI2S_RX_0 ... AIF_MI2S_TX_12:
-		ret = snd_soc_dai_set_fmt(cpu_dai, SND_SOC_DAIFMT_BP_FP);
+		ret = snd_soc_dai_set_fmt(cpu_dai, cpu_fmt);
 		if (ret && ret != -ENOTSUPP)
 			return ret;
 
-		if (data->priv->codec_dai_fmt) {
+		if (!rtd->dai_link->dai_fmt && data->priv->codec_dai_fmt) {
 			ret = snd_soc_dai_set_fmt(codec_dai,
 						  data->priv->codec_dai_fmt);
 			if (ret && ret != -ENOTSUPP)
