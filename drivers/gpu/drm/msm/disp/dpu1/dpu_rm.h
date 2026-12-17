@@ -42,6 +42,7 @@ struct dpu_rm {
 };
 
 struct dpu_rm_sspp_requirements {
+	struct dpu_hw_sspp *preferred;
 	bool yuv;
 	bool scale;
 	bool rot90;

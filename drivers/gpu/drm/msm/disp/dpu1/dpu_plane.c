@@ -1239,6 +1239,7 @@ static int dpu_plane_assign_resource_in_stage(struct dpu_sw_pipe *pipe,
 					      dpu_kms->catalog->caps->max_linewidth))
 		return 0;
 
+	reqs->preferred = NULL;
 	r_pipe->sspp = dpu_rm_reserve_sspp(&dpu_kms->rm, global_state, crtc, reqs);
 	if (!r_pipe->sspp)
 		return -ENODEV;
@@ -1258,6 +1259,8 @@ static int dpu_plane_virtual_assign_resources(struct drm_crtc *crtc,
 	struct drm_plane *plane = plane_state->plane;
 	struct dpu_kms *dpu_kms = _dpu_plane_get_kms(plane);
 	struct dpu_rm_sspp_requirements reqs;
+	struct drm_plane_state *old = drm_atomic_get_old_plane_state(state, plane);
+	const struct dpu_plane_state *previous = NULL;
 	struct dpu_plane_state *pstate, *prev_adjacent_pstate[STAGES_PER_PLANE];
 	struct dpu_sw_pipe *pipe;
 	struct dpu_sw_pipe_cfg *pipe_cfg;
@@ -1286,6 +1289,10 @@ static int dpu_plane_virtual_assign_resources(struct drm_crtc *crtc,
 
 	reqs.rot90 = drm_rotation_90_or_270(plane_state->rotation);
 
+	/* Keep live scanout on its pipe when another output is removed. */
+	if (dpu_kms->lutdma && old && old->visible && old->crtc == crtc)
+		previous = to_dpu_plane_state(old);
+
 	for (i = 0; i < STAGES_PER_PLANE; i++) {
 		if (prev_adjacent_pstate[i] &&
 		    dpu_plane_try_multirect_shared(pstate, prev_adjacent_pstate[i], fmt,
@@ -1298,6 +1305,7 @@ static int dpu_plane_virtual_assign_resources(struct drm_crtc *crtc,
 
 		pipe = &pstate->pipe[i * PIPES_PER_STAGE];
 		pipe_cfg = &pstate->pipe_cfg[i * PIPES_PER_STAGE];
+		reqs.preferred = previous ? previous->pipe[i * PIPES_PER_STAGE].sspp : NULL;
 		ret = dpu_plane_assign_resource_in_stage(pipe, pipe_cfg,
 							 plane_state,
 							 global_state,

@@ -484,7 +484,7 @@ static int _dpu_rm_reserve_ctls(
 
 	for (i = 0; i < ARRAY_SIZE(ctl_idx) && i < num_ctls; i++) {
 		global_state->ctl_to_crtc_id[ctl_idx[i]] = crtc_id;
-		trace_dpu_rm_reserve_ctls(i + CTL_0, crtc_id);
+		trace_dpu_rm_reserve_ctls(ctl_idx[i] + CTL_0, crtc_id);
 	}
 
 	return 0;
@@ -793,6 +793,7 @@ static struct dpu_hw_sspp *dpu_rm_try_sspp(struct dpu_rm *rm,
 {
 	uint32_t crtc_id = crtc->base.id;
 	struct dpu_hw_sspp *hw_sspp;
+	int candidate = -1;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(rm->hw_sspp); i++) {
@@ -820,12 +821,21 @@ static struct dpu_hw_sspp *dpu_rm_try_sspp(struct dpu_rm *rm,
 		if (reqs->rot90 && !(hw_sspp->cap->features & DPU_SSPP_INLINE_ROTATION))
 			continue;
 
-		global_state->sspp_to_crtc_id[i] = crtc_id;
-
-		return rm->hw_sspp[i];
+		/*
+		 * Retain the first eligible fallback and never bypass the
+		 * ownership, format, scaling or rotation checks above.
+		 */
+		if (candidate < 0 || hw_sspp == reqs->preferred)
+			candidate = i;
+		if (!reqs->preferred || hw_sspp == reqs->preferred)
+			break;
 	}
 
-	return NULL;
+	if (candidate < 0)
+		return NULL;
+
+	global_state->sspp_to_crtc_id[candidate] = crtc_id;
+	return rm->hw_sspp[candidate];
 }
 
 /**
