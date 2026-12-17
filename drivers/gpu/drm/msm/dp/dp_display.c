@@ -8,6 +8,7 @@
 #include <linux/uaccess.h>
 #include <linux/debugfs.h>
 #include <linux/component.h>
+#include <linux/ktime.h>
 #include <linux/of_irq.h>
 #include <linux/phy/phy.h>
 #include <linux/delay.h>
@@ -40,6 +41,7 @@ MODULE_PARM_DESC(psr_enabled, "enable PSR for eDP and DP displays");
  */
 #define DP_SINK_CAPS_RETRIES		15
 #define DP_SINK_CAPS_RETRY_DELAY_MS	150
+#define ERHAI_DP_PROBE_BUDGET_MS	2500
 
 #define HPD_STRING_SIZE 30
 
@@ -290,11 +292,18 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 	struct drm_connector *connector = dp->msm_dp_display.connector;
 	const struct drm_display_info *info = &connector->display_info;
 	const struct drm_edid *drm_edid = NULL;
+	bool erhai = !dp->msm_dp_display.is_edp && of_machine_is_compatible("oneplus,erhai");
+	ktime_t deadline = ktime_add_ms(ktime_get(), ERHAI_DP_PROBE_BUDGET_MS);
 	unsigned int tries = 0;
 	int rc;
 
 	rc = msm_dp_display_read_link_caps(dp);
 	while (rc && tries++ < DP_SINK_CAPS_RETRIES) {
+		/* HPD and modeset locks must not be held for minutes on unplug. */
+		if (erhai && !ktime_before(ktime_add_ms(ktime_get(),
+						       DP_SINK_CAPS_RETRY_DELAY_MS), deadline))
+			break;
+
 		drm_dbg_dp(dp->drm_dev, "sink caps read failed (%d), retry %u/%u\n",
 			   rc, tries, DP_SINK_CAPS_RETRIES);
 		msleep(DP_SINK_CAPS_RETRY_DELAY_MS);
@@ -303,7 +312,23 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 	if (rc)
 		goto end;
 
+	/*
+	 * On Erhai an external DP converter may assert HPD while its
+	 * downstream link is still waking up. Power it before reading EDID,
+	 * not after the connector has already been updated.
+	 */
+	if (erhai) {
+		msm_dp_link_psm_config(dp->link, &dp->panel->link_info, false);
+		if (!dp->msm_dp_display.power_on)
+			msleep(DP_SINK_CAPS_RETRY_DELAY_MS);
+	}
+
 	drm_edid = drm_edid_read_ddc(connector, &dp->aux->ddc);
+	if (erhai && !drm_edid &&
+	    ktime_before(ktime_add_ms(ktime_get(), DP_SINK_CAPS_RETRY_DELAY_MS), deadline)) {
+		msleep(DP_SINK_CAPS_RETRY_DELAY_MS);
+		drm_edid = drm_edid_read_ddc(connector, &dp->aux->ddc);
+	}
 	drm_edid_connector_update(connector, drm_edid);
 
 	if (!drm_edid) {
@@ -330,7 +355,8 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 	 * set sink to normal operation mode -- D0
 	 * before dpcd read
 	 */
-	msm_dp_link_psm_config(dp->link, &dp->panel->link_info, false);
+	if (!erhai)
+		msm_dp_link_psm_config(dp->link, &dp->panel->link_info, false);
 
 	msm_dp_link_reset_phy_params_vx_px(dp->link);
 
