@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * The OPD2413 ColorOS 15 ADSP ends at 0xa3a80000. Use the size
+ * reported by its vendor DTB 4, not the larger C.34 firmware layout.
+ * Paths also allow applying this fragment to an ABL-wrapped DTB
+ * whose symbols intentionally point to the overlay sink.
+ */
+&{/reserved-memory/adspslpi@9ee00000} {
+	reg = <0x0 0x9ee00000 0x0 0x4c80000>;
+};
+
+/*
+ * Stock OPD2413 DTBO 5, fragments 51-54, disables these reservations.
+ * Its live Linux resource tree lists 0x82800000-0x9affffff as System RAM.
+ * The MPSS remote processor remains disabled. Never add RAM ranges here.
+ */
+&{/reserved-memory/dsm-partition-1@84a00000} {
+	status = "disabled";
+};
+
+&{/reserved-memory/dsm-partition-2@89300000} {
+	status = "disabled";
+};
+
+&{/reserved-memory/mpss@8ba00000} {
+	status = "disabled";
+};
+
+&{/reserved-memory/qdss@82800000} {
+	status = "disabled";
+};
+
+/*
+ * Keep both fixed VM pools at the addresses supplied by SM8750.
+ * Vendor DTB 4 uses reusable pools with 4 MiB alignment. Neither
+ * region is the hypervisor itself or a default DMA pool.
+ */
+&{/reserved-memory/trust-ui-vm@f3800000} {
+	/delete-property/ no-map;
+	compatible = "shared-dma-pool";
+	alignment = <0x0 0x400000>;
+	reusable;
+};
+
+&{/reserved-memory/oem-vm@f7c00000} {
+	/delete-property/ no-map;
+	compatible = "shared-dma-pool";
+	alignment = <0x0 0x400000>;
+	reusable;
+};
