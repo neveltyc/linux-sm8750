@@ -173,6 +173,23 @@ static void __dwc3_set_mode(struct work_struct *work)
 	bool notify_glue;
 	int i;
 
+	/*
+	 * Erhai's dock can report the host role before the DP pin assignment.
+	 * Starting xHCI immediately races the QMP lane switch: tearing down
+	 * the first controller then waits on a hub descriptor timeout.
+	 * Let the PHY callback run without holding either role lock. Sample
+	 * the request again below so a detach during settling wins.
+	 */
+	if (of_machine_is_compatible("oneplus,erhai")) {
+		bool entering_host;
+
+		scoped_guard(spinlock_irqsave, &dwc->lock)
+			entering_host = dwc->desired_dr_role == DWC3_GCTL_PRTCAP_HOST &&
+					dwc->current_dr_role != DWC3_GCTL_PRTCAP_HOST;
+		if (entering_host)
+			msleep(700);
+	}
+
 	mutex_lock(&dwc->mutex);
 	spin_lock_irqsave(&dwc->lock, flags);
 	desired_dr_role = dwc->desired_dr_role;
