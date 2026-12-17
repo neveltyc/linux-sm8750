@@ -1591,9 +1591,15 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		return -EIO;
 
 
-	/* don't reallocate resources if only ACTIVE has beeen changed */
+	/*
+	 * With LUTDMA, dpu_crtc_get_topology() reserves one DSPP per mixer
+	 * even in bypass. A color-only update must keep those resources:
+	 * the encoder's hardware pointers are refreshed only on a modeset.
+	 * Reallocating after a second CRTC is disabled can otherwise move
+	 * the active mixer's CTL without moving the physical encoder.
+	 */
 	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
-	    crtc_state->color_mgmt_changed) {
+	    (crtc_state->color_mgmt_changed && !kms->lutdma)) {
 		rc = dpu_crtc_assign_resources(crtc, crtc_state);
 		if (rc < 0)
 			return rc;
