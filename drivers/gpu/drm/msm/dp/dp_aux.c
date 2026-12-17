@@ -5,6 +5,8 @@
 
 #include <linux/delay.h>
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
+#include <linux/of.h>
 #include <linux/phy/phy.h>
 #include <drm/drm_print.h>
 
@@ -40,6 +42,8 @@ struct msm_dp_aux_private {
 	bool initted;
 	bool is_edp;
 	bool enable_xfers;
+	bool erhai_external;
+	ktime_t retry_after;
 	u32 offset;
 	u32 segment;
 
@@ -192,6 +196,10 @@ static ssize_t msm_dp_aux_cmd_fifo_tx(struct msm_dp_aux_private *aux,
 	ssize_t ret;
 	unsigned long time_left;
 
+	/* Also cover the internal I2C-over-AUX EDID offset transactions. */
+	if (aux->erhai_external && ktime_before(ktime_get(), aux->retry_after))
+		return -ETIMEDOUT;
+
 	reinit_completion(&aux->comp);
 
 	ret = msm_dp_aux_write(aux, msg);
@@ -200,8 +208,17 @@ static ssize_t msm_dp_aux_cmd_fifo_tx(struct msm_dp_aux_private *aux,
 
 	time_left = wait_for_completion_timeout(&aux->comp,
 						msecs_to_jiffies(250));
-	if (!time_left)
+	if (!time_left) {
+		/*
+		 * A disappearing dock can stop delivering AUX interrupts.
+		 * Let the DRM helper exhaust its immediate retries without
+		 * blocking 250 ms for each one. The next HPD retry is later
+		 * than this quiet period. Do not throttle NACK or DEFER.
+		 */
+		if (aux->erhai_external)
+			aux->retry_after = ktime_add_ms(ktime_get(), 100);
 		return -ETIMEDOUT;
+	}
 
 	return ret;
 }
@@ -387,6 +404,12 @@ static ssize_t msm_dp_aux_transfer(struct drm_dp_aux *msm_dp_aux,
 	 */
 	if (!aux->is_edp && !aux->enable_xfers) {
 		ret = -ENXIO;
+		goto exit;
+	}
+
+	/* No hardware operation means no extra PHY resets or calibration. */
+	if (aux->erhai_external && ktime_before(ktime_get(), aux->retry_after)) {
+		ret = -ETIMEDOUT;
 		goto exit;
 	}
 
@@ -693,6 +716,7 @@ struct drm_dp_aux *msm_dp_aux_get(struct device *dev,
 	init_completion(&aux->comp);
 	aux->cmd_busy = false;
 	aux->is_edp = is_edp;
+	aux->erhai_external = !is_edp && of_machine_is_compatible("oneplus,erhai");
 	mutex_init(&aux->mutex);
 
 	aux->dev = dev;
