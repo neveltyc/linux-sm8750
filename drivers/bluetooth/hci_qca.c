@@ -73,6 +73,7 @@
 enum qca_flags {
 	QCA_IBS_DISABLED,
 	QCA_DROP_VENDOR_EVENT,
+	QCA_PERI_BAUD_PENDING,
 	QCA_SUSPENDING,
 	QCA_MEMDUMP_COLLECTION,
 	QCA_HW_ERROR_EVENT,
@@ -1267,6 +1268,30 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 	.lsize = 0, \
 	.maxlen = HCI_MAX_IBS_SIZE
 
+/*
+ * WCN7860 shares the UART with PERI-HCI. Its 0x31 command for opcode
+ * 0xfff1 is followed by a 0x34 event, including a subsystem byte before
+ * the HCI event header. Let H4 handle fragmentation and coalescing.
+ */
+static int qca_recv_peri_baud(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	static const u8 response[] = {
+		0x00, 0xff, 0x07, 0xf0, 0x01, 0x01, 0xf1, 0xff, 0x01, 0x02
+	};
+	struct hci_uart *hu = hci_get_drvdata(hdev);
+	struct qca_data *qca = hu->priv;
+
+	if (skb->len != sizeof(response) ||
+	    memcmp(skb->data, response, sizeof(response)) ||
+	    !test_and_clear_bit(QCA_PERI_BAUD_PENDING, &qca->flags)) {
+		hdev->stat.err_rx++;
+		bt_dev_err(hdev, "Unexpected PERI baud event");
+	}
+
+	kfree_skb(skb);
+	return 0;
+}
+
 static const struct h4_recv_pkt qca_recv_pkts[] = {
 	{ H4_RECV_ACL,             .recv = qca_recv_acl_data },
 	{ H4_RECV_SCO,             .recv = hci_recv_frame    },
@@ -1275,17 +1300,24 @@ static const struct h4_recv_pkt qca_recv_pkts[] = {
 	{ QCA_IBS_WAKE_IND_EVENT,  .recv = qca_ibs_wake_ind  },
 	{ QCA_IBS_WAKE_ACK_EVENT,  .recv = qca_ibs_wake_ack  },
 	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind },
+	/* Keep last: only peri_set_baudrate() enables this packet type. */
+	{ .type = 0x34, .hlen = 3, .loff = 2, .lsize = 1,
+	  .maxlen = 3 + U8_MAX, .recv = qca_recv_peri_baud },
 };
 
 static int qca_recv(struct hci_uart *hu, const void *data, int count)
 {
 	struct qca_data *qca = hu->priv;
+	int nr_pkts = ARRAY_SIZE(qca_recv_pkts) - 1;
 
 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
 		return -EUNATCH;
 
+	if (test_bit(QCA_PERI_BAUD_PENDING, &qca->flags))
+		nr_pkts++;
+
 	qca->rx_skb = h4_recv_buf(hu, qca->rx_skb, data, count,
-				  qca_recv_pkts, ARRAY_SIZE(qca_recv_pkts));
+				  qca_recv_pkts, nr_pkts);
 	if (IS_ERR(qca->rx_skb)) {
 		int err = PTR_ERR(qca->rx_skb);
 		bt_dev_err(hu->hdev, "Frame reassembly failed (%d)", err);
@@ -1425,6 +1457,7 @@ static int peri_set_baudrate(struct hci_uart *hu, unsigned int baudrate)
 	}
 
 	skb_put_data(skb, cmd, sizeof(cmd));
+	set_bit(QCA_PERI_BAUD_PENDING, &qca->flags);
 	skb_queue_tail(&qca->txq, skb);
 
 	msleep(100);
@@ -2101,6 +2134,7 @@ retry:
 	}
 
 out:
+	clear_bit(QCA_PERI_BAUD_PENDING, &qca->flags);
 	if (ret) {
 		qca_power_off(hu);
 
