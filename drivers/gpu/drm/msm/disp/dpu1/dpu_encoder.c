@@ -11,6 +11,7 @@
 #include <linux/debugfs.h>
 #include <linux/iopoll.h>
 #include <linux/kthread.h>
+#include <linux/of.h>
 #include <linux/seq_file.h>
 
 #include <drm/display/drm_dsc_helper.h>
@@ -1150,6 +1151,41 @@ void dpu_encoder_cleanup_wb_job(struct drm_encoder *drm_enc,
 	}
 }
 
+/*
+ * DP can keep the MDSS power domain alive across a display power cycle.
+ * On Erhai the bonded video CTL can then retain the previous stop state.
+ * Reset only a reused, idle CTL before the new mixer/plane programming.
+ * Never reset a running timing engine or disturb the DP encoder.
+ */
+static void dpu_encoder_rearm_bonded_video(struct dpu_encoder_virt *enc,
+					   struct dpu_hw_ctl *previous)
+{
+	struct dpu_encoder_phys *master = enc->cur_master;
+	struct dpu_encoder_phys *slave = enc->cur_slave;
+	struct dpu_hw_intf_status a = {}, b = {};
+	int ret;
+
+	if (!previous || !master || !slave || enc->enabled ||
+	    enc->disp_info.intf_type != INTF_DSI ||
+	    master->intf_mode != INTF_MODE_VIDEO || slave->intf_mode != INTF_MODE_VIDEO ||
+	    master->hw_ctl != previous || slave->hw_ctl != previous ||
+	    !of_machine_is_compatible("oneplus,erhai"))
+		return;
+
+	if (!previous->ops.reset || !master->hw_intf || !slave->hw_intf ||
+	    !master->hw_intf->ops.get_status || !slave->hw_intf->ops.get_status)
+		return;
+
+	master->hw_intf->ops.get_status(master->hw_intf, &a);
+	slave->hw_intf->ops.get_status(slave->hw_intf, &b);
+	if (a.is_en || b.is_en)
+		return;
+
+	ret = previous->ops.reset(previous);
+	if (ret)
+		DPU_ERROR("bonded video CTL reset failed before modeset: %d\n", ret);
+}
+
 static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 					     struct drm_crtc_state *crtc_state,
 					     struct drm_connector_state *conn_state)
@@ -1162,6 +1198,7 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 	struct dpu_hw_blk *hw_ctl[MAX_CHANNELS_PER_ENC];
 	struct dpu_hw_blk *hw_dsc[MAX_CHANNELS_PER_ENC];
 	struct dpu_hw_blk *hw_cwb[MAX_CHANNELS_PER_ENC];
+	struct dpu_hw_ctl *previous;
 	int num_ctl, num_pp, num_dsc, num_pp_per_intf;
 	int num_cwb = 0;
 	bool is_cwb_encoder;
@@ -1189,6 +1226,7 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 	}
 
 	trace_dpu_enc_mode_set(DRMID(drm_enc));
+	previous = dpu_enc->cur_master ? dpu_enc->cur_master->hw_ctl : NULL;
 
 	/* Query resource that have been reserved in atomic check step. */
 	if (is_cwb_encoder) {
@@ -1272,6 +1310,8 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 		if (phys->ops.atomic_mode_set)
 			phys->ops.atomic_mode_set(phys, crtc_state, conn_state);
 	}
+
+	dpu_encoder_rearm_bonded_video(dpu_enc, previous);
 }
 
 static void _dpu_encoder_virt_enable_helper(struct drm_encoder *drm_enc)
