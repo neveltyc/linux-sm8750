@@ -48,3 +48,62 @@
 	alignment = <0x0 0x400000>;
 	reusable;
 };
+
+/*
+ * The OPD2413 thermal HAL reports 105 C with a 5 C hysteresis on
+ * the per-core sensors. Preserve the higher emergency trip points.
+ * The first cooling step limits the two frequency domains to 3072
+ * and 3513.6 MHz (cooling states 2 and 4 on this speed bin).
+ * This board reached 95 C from idle in about 320 ms under eight
+ * AES workers. The inherited 250 ms interval barely samples that
+ * transient. Use 10 ms while either passive trip is asserted, with
+ * sensor interrupts alone below the trips. The interval is a profile
+ * choice, not a claim about the stock controller's sampling rate.
+ */
+#define ERHAI_CPUS_0 <&{/cpus/cpu@0} 2 0xffffffff>, \
+		     <&{/cpus/cpu@100} 2 0xffffffff>, \
+		     <&{/cpus/cpu@200} 2 0xffffffff>, \
+		     <&{/cpus/cpu@300} 2 0xffffffff>, \
+		     <&{/cpus/cpu@400} 2 0xffffffff>, \
+		     <&{/cpus/cpu@500} 2 0xffffffff>
+#define ERHAI_CPUS_1 <&{/cpus/cpu@10000} 4 0xffffffff>, \
+		     <&{/cpus/cpu@10100} 4 0xffffffff>
+
+#define ERHAI_PASSIVE(zone, alert, cluster)				\
+&{/thermal-zones/zone} {						\
+	polling-delay-passive = <10>;					\
+	trips {								\
+		alert: opd-105000 {					\
+			temperature = <105000>;				\
+			hysteresis = <5000>;				\
+			type = "passive";				\
+		};							\
+	};								\
+	cooling-maps {							\
+		opd-105000 {						\
+			trip = <&alert>;				\
+			cooling-device = ERHAI_CPUS_##cluster;		\
+		};							\
+	};								\
+};
+
+ERHAI_PASSIVE(cpu-0-0-0-thermal, opd_0_0_0, 0)
+ERHAI_PASSIVE(cpu-0-0-1-thermal, opd_0_0_1, 0)
+ERHAI_PASSIVE(cpu-0-1-0-thermal, opd_0_1_0, 0)
+ERHAI_PASSIVE(cpu-0-1-1-thermal, opd_0_1_1, 0)
+ERHAI_PASSIVE(cpu-0-2-0-thermal, opd_0_2_0, 0)
+ERHAI_PASSIVE(cpu-0-2-1-thermal, opd_0_2_1, 0)
+ERHAI_PASSIVE(cpu-0-3-0-thermal, opd_0_3_0, 0)
+ERHAI_PASSIVE(cpu-0-3-1-thermal, opd_0_3_1, 0)
+ERHAI_PASSIVE(cpu-0-4-0-thermal, opd_0_4_0, 0)
+ERHAI_PASSIVE(cpu-0-4-1-thermal, opd_0_4_1, 0)
+ERHAI_PASSIVE(cpu-0-5-0-thermal, opd_0_5_0, 0)
+ERHAI_PASSIVE(cpu-0-5-1-thermal, opd_0_5_1, 0)
+ERHAI_PASSIVE(cpu-1-0-0-thermal, opd_1_0_0, 1)
+ERHAI_PASSIVE(cpu-1-0-1-thermal, opd_1_0_1, 1)
+ERHAI_PASSIVE(cpu-1-1-0-thermal, opd_1_1_0, 1)
+ERHAI_PASSIVE(cpu-1-1-1-thermal, opd_1_1_1, 1)
+
+#undef ERHAI_PASSIVE
+#undef ERHAI_CPUS_0
+#undef ERHAI_CPUS_1
