@@ -2486,7 +2486,13 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 
 	qcom_pcie_icc_opp_update(pcie);
 
-	if (pcie->mhi)
+	/*
+	 * Reading the optional MHI link counters on Erhai was followed by
+	 * a TrustZone fatal notification and a platform reset. Keep this
+	 * diagnostic interface unavailable until safe access is verified.
+	 * This does not change link training or the suspend handshake.
+	 */
+	if (pcie->mhi && !of_machine_is_compatible("oneplus,erhai"))
 		qcom_pcie_init_debugfs(pcie);
 
 	return 0;
