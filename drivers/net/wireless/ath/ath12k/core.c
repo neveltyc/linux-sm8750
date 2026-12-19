@@ -153,6 +153,10 @@ EXPORT_SYMBOL(ath12k_core_suspend);
 
 int ath12k_core_suspend_late(struct ath12k_base *ab)
 {
+	bool ce_enabled, irq_enabled;
+#ifdef CONFIG_ACPI
+	bool acpi_started = ab->acpi.started;
+#endif
 	int ret;
 
 	ret = ath12k_core_continue_suspend_resume(ab);
@@ -160,11 +164,28 @@ int ath12k_core_suspend_late(struct ath12k_base *ab)
 		return ret;
 
 	ath12k_acpi_stop(ab);
-
+	ce_enabled = test_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags);
+	irq_enabled = test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags);
 	ath12k_hif_irq_disable(ab);
 	ath12k_hif_ce_irq_disable(ab);
 
-	return ath12k_hif_power_down(ab, true);
+	ret = ath12k_hif_power_down(ab, true);
+	if (ret != -EBUSY)
+		return ret;
+
+	/* A failed suspend_late is not paired with resume_early. Only
+	 * -EBUSY guarantees the HIF was left in its original state.
+	 */
+	if (ce_enabled)
+		ath12k_hif_ce_irq_enable(ab);
+	if (irq_enabled)
+		ath12k_hif_irq_enable(ab);
+#ifdef CONFIG_ACPI
+	if (acpi_started && ath12k_acpi_start(ab))
+		ath12k_warn(ab, "failed to restore ACPI on suspend abort\n");
+#endif
+
+	return ret;
 }
 EXPORT_SYMBOL(ath12k_core_suspend_late);
 
