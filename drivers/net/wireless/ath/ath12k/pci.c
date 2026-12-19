@@ -1535,7 +1535,7 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 	return 0;
 }
 
-void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
+int ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 {
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
 
@@ -1549,7 +1549,7 @@ void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 	/* Calibration powers up MHI before mission-mode CE setup. */
 	if (!test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags) &&
 	    !test_bit(ATH12K_MHI_POWER_ON, &ab_pci->mhi_state))
-		return;
+		return 0;
 
 	/* restore aspm in case firmware bootup fails */
 	ath12k_pci_aspm_restore(ab_pci);
@@ -1559,6 +1559,8 @@ void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 	ath12k_mhi_stop(ab_pci, is_suspend);
 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
 	ath12k_pci_sw_reset(ab_pci->ab, false);
+
+	return 0;
 }
 
 static const struct ath12k_hif_ops ath12k_pci_hif_ops = {

@@ -147,19 +147,6 @@ int ath12k_core_suspend(struct ath12k_base *ab)
 		wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
 	}
 
-	/* PM framework skips suspend_late/resume_early callbacks
-	 * if other devices report errors in their suspend callbacks.
-	 * However ath12k_core_resume() would still be called because
-	 * here we return success thus kernel put us on dpm_suspended_list.
-	 * Since we won't go through a power down/up cycle, there is
-	 * no chance to call complete(&ab->restart_completed) in
-	 * ath12k_core_restart(), making ath12k_core_resume() timeout.
-	 * So call it here to avoid this issue. This also works in case
-	 * no error happens thus suspend_late/resume_early get called,
-	 * because it will be reinitialized in ath12k_core_resume_early().
-	 */
-	complete(&ab->restart_completed);
-
 	return 0;
 }
 EXPORT_SYMBOL(ath12k_core_suspend);
@@ -177,9 +164,7 @@ int ath12k_core_suspend_late(struct ath12k_base *ab)
 	ath12k_hif_irq_disable(ab);
 	ath12k_hif_ce_irq_disable(ab);
 
-	ath12k_hif_power_down(ab, true);
-
-	return 0;
+	return ath12k_hif_power_down(ab, true);
 }
 EXPORT_SYMBOL(ath12k_core_suspend_late);
 
@@ -194,8 +179,11 @@ int ath12k_core_resume_early(struct ath12k_base *ab)
 	reinit_completion(&ab->restart_completed);
 	WRITE_ONCE(ab->resuming, true);
 	ret = ath12k_hif_power_up(ab);
-	if (ret)
+	if (ret) {
+		/* No firmware restart is pending on a synchronous failure. */
+		WRITE_ONCE(ab->resuming, false);
 		ath12k_warn(ab, "failed to power up hif during resume: %d\n", ret);
+	}
 
 	return ret;
 }
@@ -209,6 +197,10 @@ int ath12k_core_resume(struct ath12k_base *ab)
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
 		return ret;
+
+	/* An aborted suspend can skip resume_early entirely. */
+	if (!READ_ONCE(ab->resuming))
+		return 0;
 
 	time_left = wait_for_completion_timeout(&ab->restart_completed,
 						ATH12K_RESET_TIMEOUT_HZ);
