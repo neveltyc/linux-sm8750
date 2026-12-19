@@ -1208,11 +1208,26 @@ static const struct regmap_config cps8601_regmap_cfg = {
 	.max_register	= 0xffff,
 };
 
-/* program-mode space (fw update): 32-bit register addresses on the wire */
+/*
+ * The program map uses sparse 32-bit addresses. Keep it distinct from
+ * the normal map and do not offer a linear debugfs register dump. Only
+ * the two mailbox result words are read in programming mode.
+ */
+static const struct regmap_range cps8601_prog_reads[] = {
+	regmap_reg_range(CPS8601_SRAM_STATUS, CPS8601_SRAM_STATUS + 3),
+	regmap_reg_range(CPS8601_SRAM_WINDOW_A, CPS8601_SRAM_WINDOW_A + 3),
+};
+
+static const struct regmap_access_table cps8601_prog_rd_table = {
+	.yes_ranges = cps8601_prog_reads,
+	.n_yes_ranges = ARRAY_SIZE(cps8601_prog_reads),
+};
+
 static const struct regmap_config cps8601_progmap_cfg = {
+	.name		= "program",
 	.reg_bits	= 32,
 	.val_bits	= 8,
-	.max_register	= 0xffffffff,
+	.rd_table	= &cps8601_prog_rd_table,
 };
 
 /* No wake source or IRQ wake: the coil rail is released before suspend. */
