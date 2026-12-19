@@ -1612,14 +1612,18 @@ static int va_macro_probe(struct platform_device *pdev)
 	if (IS_ERR(va->pds))
 		return PTR_ERR(va->pds);
 
-	ret = of_property_read_u32(dev->of_node, "qcom,dmic-sample-rate",
-				   &sample_rate);
-	if (ret) {
-		dev_err(dev, "qcom,dmic-sample-rate dt entry missing\n");
+	/* The binding permits an absent rate. Use the existing /2 default
+	 * and continue to report malformed properties separately.
+	 */
+	if (!of_property_present(dev->of_node, "qcom,dmic-sample-rate")) {
 		va->dmic_clk_div = VA_MACRO_CLK_DIV_2;
 	} else {
-		ret = va_macro_validate_dmic_sample_rate(sample_rate, va);
-		if (!ret) {
+		ret = of_property_read_u32(dev->of_node, "qcom,dmic-sample-rate",
+					   &sample_rate);
+		if (ret) {
+			dev_err(dev, "cannot read qcom,dmic-sample-rate: %d\n", ret);
+			va->dmic_clk_div = VA_MACRO_CLK_DIV_2;
+		} else if (!va_macro_validate_dmic_sample_rate(sample_rate, va)) {
 			ret = -EINVAL;
 			goto err;
 		}
