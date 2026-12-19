@@ -156,9 +156,18 @@ static void ath12k_mhi_op_status_cb(struct mhi_controller *mhi_cntrl,
 		}
 
 		if (!(test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))) {
+			guard(spinlock_irqsave)(&ab->base_lock);
+
 			set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 			set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
-			queue_work(ab->workqueue_aux, &ab->reset_work);
+			/* Serialize the hand-off to the PCI complete callback. */
+			if (test_bit(ATH12K_PCI_FLAG_PM_TRANSITION, &ab_pci->flags)) {
+				set_bit(ATH12K_PCI_FLAG_RESET_PENDING, &ab_pci->flags);
+				if (READ_ONCE(ab->resuming))
+					complete(&ab->restart_completed);
+			} else {
+				queue_work(ab->workqueue_aux, &ab->reset_work);
+			}
 		}
 		break;
 	default:
@@ -542,6 +551,13 @@ void ath12k_mhi_reset_context(struct ath12k_pci *ab_pci)
 
 	if (test_bit(ATH12K_MHI_INIT, &ab_pci->mhi_state))
 		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_DEINIT);
+}
+
+bool ath12k_mhi_can_suspend(struct ath12k_pci *ab_pci)
+{
+	return !ab_pci->mhi_ctrl->no_m3 &&
+	       READ_ONCE(ab_pci->mhi_state) ==
+	       (BIT(ATH12K_MHI_INIT) | BIT(ATH12K_MHI_POWER_ON));
 }
 
 int ath12k_mhi_suspend(struct ath12k_pci *ab_pci)
