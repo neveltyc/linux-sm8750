@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* OPD2413 16 GiB, ColorOS 15 firmware, vendor DTB 4 and DTBO 5 only. */
+#include "sm8750-erhai.dts"
+#include "sm8750-erhai-opd2413-16g.dtsi"
