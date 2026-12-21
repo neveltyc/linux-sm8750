@@ -62,7 +62,8 @@
 #define CPS8601_REG_Q_CALI_MODE		0x15	/* 1B W, 0xAA enter / 0xFF exit */
 #define CPS8601_CALI_ENTER		0xAA
 #define CPS8601_CALI_EXIT		0xFF
-#define CPS8601_CMD_START_Q_CALI	0x40	/* CTRL bit 6, vendor RMW */
+#define CPS8601_CMD_SEND_FSK		BIT(4)
+#define CPS8601_CMD_START_Q_CALI	BIT(6)	/* CTRL bit 6, vendor RMW */
 #define CPS8601_REG_RX_FRAME		0x40	/* 11B burst */
 
 #define CPS8601_CHIP_ID			0x8601
@@ -374,9 +375,9 @@ static int cps8601_write16(struct cps8601 *chip, u16 reg, u16 val);
 
 static int cps8601_q_cali(struct cps8601 *chip)
 {
-	unsigned int ctrl = 0, res = 0, cnt = 0;
+	unsigned int res, cnt = 0;
 	u16 flag = 0;
-	int i, ret;
+	int i, ret, exit_ret;
 
 	/* Stock wake handshake: GP_0 (the DT "sleep" line) high, then up to
 	 * TX_WAKEUP_WAIT_MS for the TX_WAKEUP interrupt, which is not armed
@@ -385,46 +386,59 @@ static int cps8601_q_cali(struct cps8601 *chip)
 	gpiod_set_value(chip->sleep_gpiod, 1);
 	msleep(CPS8601_WAKE_WAIT_MS);
 	/* vendor writes INT_EN = 0xffff in every irq pass */
-	cps8601_write16(chip, CPS8601_REG_IRQ_CLEAR, 0xffff);
-	cps8601_write16(chip, 0x05, 0xffff);
+	ret = cps8601_write16(chip, CPS8601_REG_IRQ_CLEAR, 0xffff);
+	if (ret)
+		goto sleep;
+	ret = cps8601_write16(chip, 0x05, 0xffff);
+	if (ret)
+		goto sleep;
 
 	ret = regmap_write(chip->regmap, CPS8601_REG_Q_CALI_MODE,
 			   CPS8601_CALI_ENTER);
-	if (ret) {
-		gpiod_set_value(chip->sleep_gpiod, 0);
-		return ret;
-	}
+	if (ret)
+		goto sleep;
 
 	gpiod_set_value(chip->scan_gpiod, 1);
 
-	regmap_read(chip->regmap, CPS8601_REG_CTRL, &ctrl);
-	ctrl |= CPS8601_CMD_START_Q_CALI;
-	regmap_write(chip->regmap, CPS8601_REG_CTRL, ctrl);
+	ret = regmap_write_bits(chip->regmap, CPS8601_REG_CTRL,
+				CPS8601_CMD_START_Q_CALI, CPS8601_CMD_START_Q_CALI);
+	if (ret)
+		goto exit_cali;
 
-	/* Wait for the Q_CALI interrupt (INT_FLAG bit 12) <= 5 s. */
+	/* Only consume the result once this calibration has completed. */
 	for (i = 0; i < 200; i++) {
 		usleep_range(20000, 30000);
 		ret = cps8601_read16(chip, CPS8601_REG_IRQ_STATUS, &flag);
 		if (!ret && (flag & CPS8601_IRQ_Q_CALI))
 			break;
 	}
-	regmap_read(chip->regmap, CPS8601_REG_Q_CALI_RES, &res);
+	if (i == 200) {
+		ret = ret ?: -ETIMEDOUT;
+		goto exit_cali;
+	}
+	ret = regmap_read(chip->regmap, CPS8601_REG_Q_CALI_RES, &res);
+	if (ret)
+		goto exit_cali;
 	regmap_read(chip->regmap, 0x0d, &cnt);
 
-	regmap_write(chip->regmap, CPS8601_REG_Q_CALI_MODE,
-		     CPS8601_CALI_EXIT);
-
-	if (res == 1)
-		dev_info(chip->dev,
-			 "q-cali success (flag %#x, times %u, %u ms)\n",
-			 flag, cnt, i * 25);
-	else
+	if (res != 1) {
 		dev_warn(chip->dev,
 			 "q-cali failed (res %u, flag %#x, times %u)\n",
 			 res, flag, cnt);
+		ret = -EIO;
+	}
 
+exit_cali:
+	exit_ret = regmap_write(chip->regmap, CPS8601_REG_Q_CALI_MODE,
+				CPS8601_CALI_EXIT);
+	if (!ret)
+		ret = exit_ret;
+	if (!ret)
+		dev_dbg(chip->dev, "q-cali complete (flag %#x, times %u)\n",
+			flag, cnt);
+sleep:
 	gpiod_set_value(chip->sleep_gpiod, 0);
-	return res == 1 ? 0 : -EIO;
+	return ret;
 }
 
 static int cps8601_read16(struct cps8601 *chip, u16 reg, u16 *val)
@@ -1155,7 +1169,6 @@ static DEVICE_ATTR_WO(scan);
  */
 static int cps8601_send_wake_fsk(struct cps8601 *chip)
 {
-	unsigned int ctrl = 0;
 	int ret;
 
 	ret = regmap_write(chip->regmap, 0x4b, 0x1f);
@@ -1164,9 +1177,9 @@ static int cps8601_send_wake_fsk(struct cps8601 *chip)
 	ret = regmap_write(chip->regmap, 0x4c, 0xac);
 	if (ret)
 		return ret;
-	regmap_read(chip->regmap, CPS8601_REG_CTRL, &ctrl);
-	return regmap_write(chip->regmap, CPS8601_REG_CTRL,
-			    ctrl | 0x10 /* TX_CMD_SEND_FSK */);
+	/* TX_CMD_SEND_FSK is a command, so always issue the write. */
+	return regmap_write_bits(chip->regmap, CPS8601_REG_CTRL,
+				 CPS8601_CMD_SEND_FSK, CPS8601_CMD_SEND_FSK);
 }
 
 static ssize_t fsk_store(struct device *dev,
