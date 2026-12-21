@@ -208,6 +208,37 @@ config BATTERY_PMU
 	  Say Y here to expose battery information on Apple machines
 	  through the generic battery class.
 
+source "drivers/power/supply/ufcs/Kconfig"
+
+config CHARGER_SC8547A
+	tristate "Southchip SC8547A charge pump / VOOC PHY"
+	depends on I2C && OF && BATTERY_QCOM_BATTMGR && IIO
+	select REGMAP_I2C if OPLUS_UFCS_CLASS
+	help
+	  Southchip SC8547A charge pump and PPS hardware interface.
+	  The battery manager selects serial SUPERVOOC for dedicated chargers.
+	  Each I2C instance binds one pump; the PPS engine controls the primary.
+	  Telemetry and hardware protections remain available without serial mode.
+
+config CHARGER_ERHAI_PPS
+	tristate "Erhai ADSP PPS fast-charge engine"
+	depends on BATTERY_QCOM_BATTMGR && CHARGER_SC8547A
+	help
+	  Negotiate PPS through the battery manager and control the SC8547A.
+	  The battery manager serializes PPS, fixed PD and charge limits.
+	  PPS is enabled by default and exits to 5 V before system suspend.
+	  Hardware failures release the pump and restore the ordinary charger.
+
+config CHARGER_CPS8601
+	tristate "CPS8601 wireless pen charger"
+	depends on I2C && OF && BATTERY_QCOM_BATTMGR
+	select REGMAP_I2C
+	help
+	  Support the CPS8601 inductive pen charger and its ADSP hboost rail.
+	  A dedicated GLINK owner receives acknowledgements for rail requests.
+	  The driver exposes stylus presence, charge level and scan controls.
+	  Charging pauses during system suspend without adding a wake source.
+
 config BATTERY_QCOM_BATTMGR
 	tristate "Qualcomm PMIC GLINK battery manager support"
 	depends on QCOM_PMIC_GLINK
@@ -216,6 +247,16 @@ config BATTERY_QCOM_BATTMGR
 	  Say Y here to enable the Qualcomm PMIC GLINK power supply driver,
 	  which is used on modern Qualcomm platforms to provide battery and
 	  power supply information.
+
+config BATTERY_QCOM_BATTMGR_ERHAI_KUNIT_TEST
+	bool "OnePlus Pad 2 Pro buck supervisor tests" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && BATTERY_QCOM_BATTMGR
+	default KUNIT_ALL_TESTS
+	help
+	  Check when the OnePlus Pad 2 Pro buck supervisor cycles the
+	  charge enable after the charger firmware stopped a charge on its
+	  own, against samples recorded on a USB 2.0 port. No PMIC GLINK
+	  transport is used.
 
 config BATTERY_OLPC
 	tristate "One Laptop Per Child battery"
