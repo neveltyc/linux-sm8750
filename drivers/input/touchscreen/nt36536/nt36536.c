@@ -1486,18 +1486,19 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 		return -ENOMEM;
 	}
 
-	ts->xbuf = (uint8_t *)kzalloc((NVT_TRANSFER_LEN+1+DUMMY_BYTES), GFP_KERNEL);
-	if(ts->xbuf == NULL) {
+	ts->xbuf = devm_kzalloc(&client->dev, NVT_TRANSFER_LEN + 1 + DUMMY_BYTES,
+				GFP_KERNEL);
+	if (!ts->xbuf) {
 		NVT_ERR("kzalloc for xbuf failed!\n");
 		ret = -ENOMEM;
-		goto err_malloc_xbuf;
+		goto err_free_ts;
 	}
 
-	ts->rbuf = (uint8_t *)kzalloc(NVT_READ_LEN, GFP_KERNEL);
-	if(ts->rbuf == NULL) {
+	ts->rbuf = devm_kzalloc(&client->dev, NVT_READ_LEN, GFP_KERNEL);
+	if (!ts->rbuf) {
 		NVT_ERR("kzalloc for rbuf failed!\n");
 		ret = -ENOMEM;
-		goto err_malloc_rbuf;
+		goto err_free_ts;
 	}
 
 	ts->client = client;
@@ -1824,20 +1825,9 @@ err_chipvertrim_failed:
 err_spi_setup:
 err_ckeck_full_duplex:
 	spi_set_drvdata(client, NULL);
-	if (ts->rbuf) {
-		kfree(ts->rbuf);
-		ts->rbuf = NULL;
-	}
-err_malloc_rbuf:
-	if (ts->xbuf) {
-		kfree(ts->xbuf);
-		ts->xbuf = NULL;
-	}
-err_malloc_xbuf:
-	if (ts) {
-		kfree(ts);
-		ts = NULL;
-	}
+err_free_ts:
+	kfree(ts);
+	ts = NULL;
 	return ret;
 }
 
