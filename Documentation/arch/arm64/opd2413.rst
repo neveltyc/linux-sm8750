@@ -1,0 +1,28 @@
+.. SPDX-License-Identifier: GPL-2.0
+
+OnePlus Pad 2 Pro (Erhai)
+=========================
+
+This branch targets the OnePlus Pad 2 Pro (model OPD2413, codename
+Erhai). It starts at Linux v7.3.10. Board bring-up is pending.
+
+Reference hardware
+------------------
+
+* SoC: Qualcomm Snapdragon 8 Elite (SM8750), eight Oryon CPU cores
+* GPU: Adreno 830
+* Memory and storage: 16 GiB LPDDR5X, 512 GB UFS 4.0
+* Display: 13.2-inch 3392 x 2400 dual-DSI panel
+* Input: Novatek NT36536 touchscreen and pen, detachable Pogo keyboard
+  with touchpad
+* Wireless: Qualcomm WCN7860 (Wi-Fi 7 over PCIe, Bluetooth over UART)
+
+Acknowledgements
+----------------
+
+Thanks to yzddmr6 and the contributors to the
+`SM8750 kernel tree <https://github.com/yzddmr6/linux-sm8750>`_ and
+`OnePlus Pad 2 Pro port <https://github.com/yzddmr6/onepluspad-2pro-mainline>`_
+for the original board support and hardware validation. The initial
+kernel reference is commit e87020348141086978e542fcd9661fbf4359e82a
+based on Linux v7.4-rc2.

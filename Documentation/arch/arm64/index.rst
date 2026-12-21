@@ -24,6 +24,7 @@ ARM64 Architecture
     memory-tagging-extension
     mops
     mpam
+    opd2413
     perf
     pointer-authentication
     ptdump
