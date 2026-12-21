@@ -7,6 +7,10 @@
  * Authors: Felipe Balbi <balbi@ti.com>,
  */
 
+#if IS_ENABLED(CONFIG_USB_DWC3_QCOM_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
+
 #include <linux/irq.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -14,9 +18,7 @@
 #include <linux/usb/hcd.h>
 #include <linux/bitfield.h>
 
-#include "../host/xhci-port.h"
-#include "../host/xhci-ext-caps.h"
-#include "../host/xhci-caps.h"
+#include "../host/xhci.h"
 #include "../host/xhci-plat.h"
 #include "core.h"
 
@@ -78,7 +80,18 @@ static void dwc3_xhci_plat_start(struct usb_hcd *hcd)
 	dwc3_enable_susphy(dwc, true);
 }
 
+static int dwc3_xhci_resume_quirk(struct usb_hcd *hcd)
+{
+	struct dwc3 *dwc = dev_get_drvdata(hcd->self.controller->parent);
+
+	hcd_to_xhci_priv(hcd)->power_lost = dwc->xhci_power_lost;
+	dwc->xhci_power_lost = 0;
+
+	return 0;
+}
+
 static const struct xhci_plat_priv dwc3_xhci_plat_quirk = {
+	.resume_quirk = dwc3_xhci_resume_quirk,
 	.plat_start = dwc3_xhci_plat_start,
 };
 
@@ -134,6 +147,10 @@ int dwc3_host_init(struct dwc3 *dwc)
 	struct platform_device	*xhci;
 	int			ret, irq;
 	int			prop_idx = 0;
+
+#if IS_ENABLED(CONFIG_USB_DWC3_QCOM_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(dwc3_host_init, dwc);
+#endif
 
 	/*
 	 * Some platforms need to power off all Root hub ports immediately after DWC3 set to host
@@ -226,6 +243,10 @@ EXPORT_SYMBOL_GPL(dwc3_host_init);
 
 void dwc3_host_exit(struct dwc3 *dwc)
 {
+#if IS_ENABLED(CONFIG_USB_DWC3_QCOM_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(dwc3_host_exit, dwc);
+#endif
+
 	if (!dwc->xhci)
 		return;
 

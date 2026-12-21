@@ -8,6 +8,10 @@
  *	    Sebastian Andrzej Siewior <bigeasy@linutronix.de>
  */
 
+#if IS_ENABLED(CONFIG_USB_DWC3_QCOM_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
+
 #include <linux/kernel.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
@@ -2613,6 +2617,8 @@ static void __dwc3_gadget_set_speed(struct dwc3 *dwc)
 	speed = dwc->gadget_max_speed;
 	if (speed == USB_SPEED_UNKNOWN || speed > dwc->maximum_speed)
 		speed = dwc->maximum_speed;
+	if (dwc->usb3_disabled && speed > USB_SPEED_HIGH)
+		speed = USB_SPEED_HIGH;
 
 	if (speed == USB_SPEED_SUPER_PLUS &&
 	    DWC3_IP_IS(DWC32)) {
@@ -5038,6 +5044,22 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 }
 EXPORT_SYMBOL_GPL(dwc3_gadget_exit);
 
+int dwc3_gadget_prepare_phy_change(struct dwc3 *dwc)
+{
+	int ret;
+
+#if IS_ENABLED(CONFIG_USB_DWC3_QCOM_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(dwc3_gadget_prepare_phy_change, dwc);
+#endif
+
+	lockdep_assert_held(&dwc->connect_mutex);
+	ret = dwc3_gadget_soft_disconnect(dwc);
+	/* Reconnect after the PHY change will reset even a failed disconnect. */
+	dwc3_disconnect_gadget_sleepable(dwc);
+
+	return ret;
+}
+
 int dwc3_gadget_suspend(struct dwc3 *dwc)
 {
 	int ret;
@@ -5060,6 +5082,10 @@ int dwc3_gadget_suspend(struct dwc3 *dwc)
 
 int dwc3_gadget_resume(struct dwc3 *dwc)
 {
+#if IS_ENABLED(CONFIG_USB_DWC3_QCOM_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(dwc3_gadget_resume, dwc);
+#endif
+
 	if (!dwc->gadget_driver || !dwc->softconnect)
 		return 0;
 
