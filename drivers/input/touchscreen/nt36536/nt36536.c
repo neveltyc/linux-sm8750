@@ -1211,9 +1211,8 @@ static int32_t __nvt_set_pen_state(bool disable)
 	uint8_t buf[8] = {0};
 	int32_t ret = 0;
 
-	NVT_LOG("++\n");
 	msleep(35);
-	disable = (!(ts->pen_input_dev_enable) || ts->pen_is_charge) ? true : disable;
+	disable = disable || !ts->pen_input_dev_enable || ts->pen_is_charge;
 	//---set xdata index to EVENT BUF ADDR---
 	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
 	if (ret < 0) {
@@ -1228,11 +1227,8 @@ static int32_t __nvt_set_pen_state(bool disable)
 		NVT_ERR("set pen %s failed!\n", disable ? "DISABLE" : "ENABLE");
 		goto nvt_set_pen_enable_out;
 	}
-	NVT_LOG("pen charge state is %s, %s pen input device\n",
-	ts->pen_is_charge ? "ENABLE" : "DISABLE",
-	disable ? "DISABLE" : "ENABLE");
+	NVT_LOG("pen charging=%d, input disabled=%d\n", ts->pen_is_charge, disable);
 nvt_set_pen_enable_out:
-	NVT_LOG("--\n");
 	return ret;
 }
 

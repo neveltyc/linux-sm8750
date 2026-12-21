@@ -30,8 +30,6 @@
 
 #include "nt36536_mem_map.h"
 
-#define NVT_DEBUG 1
-
 //---INT trigger mode, used when the DT irq specifier carries no type---
 #define INT_TRIGGER_TYPE IRQ_TYPE_EDGE_FALLING
 
@@ -39,11 +37,8 @@
 //---SPI driver info.---
 #define NVT_SPI_NAME "nt36536"
 
-#if NVT_DEBUG
-#define NVT_LOG(fmt, args...)    pr_err("[%s] %s %d: " fmt, NVT_SPI_NAME, __func__, __LINE__, ##args)
-#else
-#define NVT_LOG(fmt, args...)    pr_info("[%s] %s %d: " fmt, NVT_SPI_NAME, __func__, __LINE__, ##args)
-#endif
+#define NVT_LOG(fmt, ...) \
+	pr_debug("[%s] %s: " fmt, NVT_SPI_NAME, __func__, ##__VA_ARGS__)
 #define NVT_ERR(fmt, args...)    pr_err("[%s] %s %d: " fmt, NVT_SPI_NAME, __func__, __LINE__, ##args)
 #define NVT_ERR_ONCE(fmt, args...) \
 	pr_err_once("[%s] %s %d: " fmt, NVT_SPI_NAME, \
