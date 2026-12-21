@@ -10,6 +10,7 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 
+#define SDAM_REG_SIZE			0x100
 #define SDAM_MEM_START			0x40
 #define REGISTER_MAP_ID			0x40
 #define REGISTER_MAP_VERSION		0x41
@@ -144,7 +145,12 @@ static int sdam_probe(struct platform_device *pdev)
 	sdam->sdam_config.owner = THIS_MODULE;
 	sdam->sdam_config.add_legacy_fixed_of_cells = true;
 	sdam->sdam_config.stride = 1;
-	sdam->sdam_config.size = sdam->size;
+	/*
+	 * Cells use offsets from the peripheral base, not from the start
+	 * of the data area at 0x40. The PBS trigger registers also live
+	 * outside the data area. Leave access checks to sdam_is_valid().
+	 */
+	sdam->sdam_config.size = SDAM_REG_SIZE;
 	sdam->sdam_config.word_size = 1;
 	sdam->sdam_config.reg_read = sdam_read;
 	sdam->sdam_config.reg_write = sdam_write;
