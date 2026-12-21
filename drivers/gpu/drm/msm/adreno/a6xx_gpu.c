@@ -11,6 +11,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/devfreq.h>
+#include <linux/of_platform.h>
 #include <linux/pm_domain.h>
 #include <linux/soc/qcom/llcc-qcom.h>
 
@@ -1566,11 +1567,75 @@ static void a6xx_dump(struct msm_gpu *gpu)
 	adreno_dump(gpu);
 }
 
+/* Drop and restore the two recovery references without waking the GPU. */
+static int a6xx_recover_suspend(struct msm_gpu *gpu, int active_submits)
+{
+	struct a6xx_gmu *gmu = &to_a6xx_gpu(to_adreno_gpu(gpu))->gmu;
+	struct device *dev = &gpu->pdev->dev;
+	int ret;
+
+	reinit_completion(&gmu->pd_gate);
+	ret = dev_pm_genpd_add_notifier(gmu->cxpd, &gmu->pd_nb);
+	if (ret)
+		return ret;
+
+	dev_pm_genpd_synced_poweroff(gmu->cxpd);
+
+	if (active_submits)
+		pm_runtime_put_noidle(dev);
+	ret = pm_runtime_put_sync_suspend(dev);
+
+	if (ret >= 0 &&
+	    !wait_for_completion_timeout(&gmu->pd_gate, msecs_to_jiffies(1000)))
+		ret = -ETIMEDOUT;
+
+	dev_pm_genpd_remove_notifier(gmu->cxpd);
+
+	if (active_submits)
+		pm_runtime_get_noresume(dev);
+	pm_runtime_get_noresume(dev);
+
+	return ret < 0 ? ret : 0;
+}
+
+/* Caller holds gpu->lock and active_lock, with active_submits cleared. */
+void a6xx_recover_pm(struct msm_gpu *gpu, int active_submits)
+{
+	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(to_adreno_gpu(gpu));
+	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
+	bool quiesced = false;
+	int ret;
+
+	ret = a6xx_recover_suspend(gpu, active_submits);
+	if (ret)
+		goto failed;
+
+	/* No submitted commands survive a confirmed CX power collapse. */
+	quiesced = true;
+	ret = pm_runtime_resume(&gpu->pdev->dev);
+	if (ret < 0)
+		goto failed;
+
+	quiesced = false;
+	ret = msm_gpu_hw_init(gpu);
+	if (ret) {
+		/* hw_init may have started the CP; stop it before ending fences. */
+		gmu->hung = true;
+		quiesced = !a6xx_recover_suspend(gpu, active_submits);
+		goto failed;
+	}
+
+	a6xx_gpu->hung = false;
+	return;
+
+failed:
+	msm_gpu_recovery_failed(gpu, ret, quiesced);
+}
+
 static void a6xx_recover(struct msm_gpu *gpu)
 {
 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
 	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
-	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
 	int active_submits;
 
 	adreno_dump_info(gpu);
@@ -1612,34 +1677,11 @@ static void a6xx_recover(struct msm_gpu *gpu)
 		a6xx_gpu_sw_reset(gpu, false);
 	}
 
-	reinit_completion(&gmu->pd_gate);
-	dev_pm_genpd_add_notifier(gmu->cxpd, &gmu->pd_nb);
-	dev_pm_genpd_synced_poweroff(gmu->cxpd);
-
-	/* Drop the rpm refcount from active submits */
-	if (active_submits)
-		pm_runtime_put(&gpu->pdev->dev);
-
-	/* And the final one from recover worker */
-	pm_runtime_put_sync(&gpu->pdev->dev);
-
-	if (!wait_for_completion_timeout(&gmu->pd_gate, msecs_to_jiffies(1000)))
-		DRM_DEV_ERROR(&gpu->pdev->dev, "cx gdsc didn't collapse\n");
-
-	dev_pm_genpd_remove_notifier(gmu->cxpd);
-
-	pm_runtime_use_autosuspend(&gpu->pdev->dev);
-
-	if (active_submits)
-		pm_runtime_get(&gpu->pdev->dev);
-
-	pm_runtime_get_sync(&gpu->pdev->dev);
+	a6xx_recover_pm(gpu, active_submits);
 
 	gpu->active_submits = active_submits;
 	mutex_unlock(&gpu->active_lock);
-
-	msm_gpu_hw_init(gpu);
-	a6xx_gpu->hung = false;
+	pm_runtime_use_autosuspend(&gpu->pdev->dev);
 }
 
 static const char *a6xx_uche_fault_block(struct msm_gpu *gpu, u32 mid)
@@ -2329,8 +2371,6 @@ static void a6xx_destroy(struct msm_gpu *gpu)
 
 	a6xx_llc_slices_destroy(a6xx_gpu);
 
-	a6xx_gmu_remove(a6xx_gpu);
-
 	adreno_gpu_cleanup(adreno_gpu);
 
 	kfree(a6xx_gpu);
@@ -2678,6 +2718,7 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 	struct adreno_platform_config *config = pdev->dev.platform_data;
 	const struct adreno_info *info = config->info;
 	struct device_node *phandle;
+	struct platform_device *gmu_pdev;
 	struct a6xx_gpu *a6xx_gpu;
 	struct adreno_gpu *adreno_gpu;
 	struct msm_gpu *gpu;
@@ -2707,18 +2748,15 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 		gpu->num_perfcntr_groups = a8xx_num_perfcntr_groups;
 	}
 
-	mutex_init(&a6xx_gpu->gmu.lock);
 	spin_lock_init(&a6xx_gpu->aperture_lock);
 
 	adreno_gpu->registers = NULL;
 
-	/* Check if there is a GMU phandle and set it up */
 	struct device_node *node __free(device_node) =
 		of_parse_phandle(pdev->dev.of_node, "qcom,gmu", 0);
-	/* FIXME: How do we gracefully handle this? */
-	BUG_ON(!node);
-
-	adreno_gpu->gmu_is_wrapper = of_device_is_compatible(node, "qcom,adreno-gmu-wrapper");
+	WARN_ON(!node);
+	adreno_gpu->gmu_is_wrapper = of_device_is_compatible(node,
+							     "qcom,adreno-gmu-wrapper");
 
 	adreno_gpu->base.hw_apriv =
 		!!(info->quirks & ADRENO_QUIRK_HAS_HW_APRIV);
@@ -2771,15 +2809,6 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 	if (adreno_is_a618(adreno_gpu) || adreno_is_7c3(adreno_gpu))
 		priv->gpu_clamp_to_idle = true;
 
-	if (adreno_has_gmu_wrapper(adreno_gpu) || adreno_has_rgmu(adreno_gpu))
-		ret = a6xx_gmu_wrapper_init(a6xx_gpu, node);
-	else
-		ret = a6xx_gmu_init(a6xx_gpu, node);
-	if (ret) {
-		a6xx_destroy(&(a6xx_gpu->base.base));
-		return ERR_PTR(ret);
-	}
-
 	adreno_gpu->uche_trap_base = 0x1fffffffff000ull;
 
 	msm_mmu_set_fault_handler(to_msm_vm(gpu->vm)->mmu, gpu,
@@ -2794,6 +2823,12 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 
 	/* Set up the preemption specific bits and pieces for each ringbuffer */
 	a6xx_preempt_init(gpu);
+
+	gmu_pdev = of_find_device_by_node(node);
+	if (gmu_pdev) {
+		platform_set_drvdata(gmu_pdev, a6xx_gpu);
+		put_device(&gmu_pdev->dev);
+	}
 
 	return gpu;
 }
