@@ -2157,8 +2157,14 @@ static unsigned int qcom_battmgr_buck_tick(struct qcom_battmgr *b)
 		return 0;
 	if (b->buck.phase == ERHAI_BUCK_OFF)
 		erhai_buck_start(&b->buck, jiffies);
-	if (time_before(jiffies, b->buck.next_sample) && !b->buck_error)
+	if (time_before(jiffies, b->buck.next_sample)) {
+		/* An early retry must not reapply old limits: erhai_buck_update()
+		 * will not evaluate a new sample until the next policy tick.
+		 */
+		if (b->buck_error && qcom_battmgr_buck_pause(b))
+			return PD_POLL_MS;
 		return jiffies_delta_to_msecs(b->buck.next_sample - jiffies) ?: 1;
+	}
 	ret = qcom_battmgr_buck_read(b, &sample);
 	if (ret)
 		goto fail;
