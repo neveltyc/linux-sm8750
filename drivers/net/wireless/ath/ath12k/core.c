@@ -1414,11 +1414,10 @@ static int ath12k_core_reconfigure_on_crash(struct ath12k_base *ab)
 
 	mutex_lock(&ab->core_lock);
 	ath12k_link_sta_rhash_tbl_destroy(ab);
-	/* The wiphy is still prepared for PM when the firmware restarts.
-	 * Do not register a new child beneath it during resume. Temperature
-	 * reads already return -ENETDOWN while the radio is off.
+	/* The wiphy outlives a firmware restart. Its PM state is not
+	 * synchronized with the firmware's restart completion.
 	 */
-	ath12k_thermal_unregister(ab, READ_ONCE(ab->resuming));
+	ath12k_thermal_unregister(ab, true);
 	ath12k_dp_pdev_free(ab);
 	ath12k_ce_cleanup_pipes(ab);
 	ath12k_wmi_detach(ab);
@@ -2279,6 +2278,38 @@ err_unassign_hw_group:
 	ath12k_core_hw_group_unassign(ab);
 
 	return ret;
+}
+
+/*
+ * Return true if removal must use the QMI failure path. An in-flight
+ * FW_READY can clear QMI_FAIL and queue restart_work. Remember a failure
+ * already seen, stop new events, and drain the producer before its work.
+ */
+bool ath12k_core_quiesce_for_remove(struct ath12k_base *ab)
+{
+	bool failed = test_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
+
+	set_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags);
+	if (ab->qmi.ab)
+		flush_work(&ab->qmi.event_work);
+	cancel_work_sync(&ab->reset_work);
+	cancel_work_sync(&ab->dump_work);
+	cancel_work_sync(&ab->restart_work);
+
+	if (!failed && !test_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags))
+		return false;
+
+	/* A late QMI failure does not undo wiphy registration. Keep the
+	 * normal group teardown in that case, including MAC unregister.
+	 */
+	guard(mutex)(&ab->ag->mutex);
+	if (test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ab->ag->flags))
+		return false;
+
+	guard(mutex)(&ab->core_lock);
+	ath12k_thermal_unregister(ab, false);
+
+	return true;
 }
 
 void ath12k_core_deinit(struct ath12k_base *ab)

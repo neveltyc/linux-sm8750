@@ -1300,7 +1300,7 @@ err_core_free:
 	return ret;
 }
 
-static void ath12k_ahb_remove_prepare(struct ath12k_base *ab)
+static void ath12k_ahb_wait_for_recovery(struct ath12k_base *ab)
 {
 	unsigned long left;
 
@@ -1310,10 +1310,6 @@ static void ath12k_ahb_remove_prepare(struct ath12k_base *ab)
 		if (!left)
 			ath12k_warn(ab, "failed to receive recovery response completion\n");
 	}
-
-	set_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags);
-	cancel_work_sync(&ab->restart_work);
-	cancel_work_sync(&ab->qmi.event_work);
 }
 
 static void ath12k_ahb_free_resources(struct ath12k_base *ab)
@@ -1337,12 +1333,14 @@ static void ath12k_ahb_remove(struct platform_device *pdev)
 {
 	struct ath12k_base *ab = platform_get_drvdata(pdev);
 
-	if (test_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags)) {
+	if (!test_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags))
+		ath12k_ahb_wait_for_recovery(ab);
+
+	if (ath12k_core_quiesce_for_remove(ab)) {
 		ath12k_ahb_power_down(ab, false);
 		goto qmi_fail;
 	}
 
-	ath12k_ahb_remove_prepare(ab);
 	ath12k_core_hw_group_cleanup(ab->ag);
 qmi_fail:
 	ath12k_core_deinit(ab);
