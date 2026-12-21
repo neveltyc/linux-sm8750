@@ -21,6 +21,7 @@
 #include <linux/soc/qcom/pmic_glink.h>
 #include <linux/spinlock.h>
 #include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/suspend.h>
 #include <linux/units.h>
 #include <linux/usb/pd.h>
@@ -446,7 +447,7 @@ struct qcom_battmgr_status {
 	int power_now;
 	unsigned int voltage_now;
 	unsigned int voltage_ocv;
-	unsigned int temperature;
+	int temperature;
 	unsigned int resistance;
 	unsigned int soh_percent;
 
@@ -3643,9 +3644,12 @@ static unsigned int qcom_battmgr_sc8280xp_parse_technology(const char *chemistry
 	return POWER_SUPPLY_TECHNOLOGY_UNKNOWN;
 }
 
-static unsigned int qcom_battmgr_sc8280xp_convert_temp(unsigned int temperature)
+/* GLINK supplies signed centi-degrees, power_supply uses deci-degrees. */
+static int qcom_battmgr_convert_temp(__le32 temperature)
 {
-	return DIV_ROUND_CLOSEST(temperature, 10);
+	s64 temp = (s32)le32_to_cpu(temperature);
+
+	return DIV_S64_ROUND_CLOSEST(temp, 10);
 }
 
 /*
@@ -3726,7 +3730,7 @@ static void qcom_battmgr_sc8280xp_callback(struct qcom_battmgr *battmgr,
 		battmgr->status.capacity = le32_to_cpu(resp->status.capacity) * 1000;
 		battmgr->status.power_now = le32_to_cpu(resp->status.rate) * 1000;
 		battmgr->status.voltage_now = le32_to_cpu(resp->status.battery_voltage) * 1000;
-		battmgr->status.temperature = qcom_battmgr_sc8280xp_convert_temp(le32_to_cpu(resp->status.temperature));
+		battmgr->status.temperature = qcom_battmgr_convert_temp(resp->status.temperature);
 
 		state = le32_to_cpu(resp->status.battery_state);
 		power_state = le32_to_cpu(resp->status.power_state);
@@ -3861,8 +3865,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->status.current_now = le32_to_cpu(resp->intval.value);
 			break;
 		case BATT_TEMP:
-			val = le32_to_cpu(resp->intval.value);
-			battmgr->status.temperature = DIV_ROUND_CLOSEST(val, 10);
+			battmgr->status.temperature = qcom_battmgr_convert_temp(resp->intval.value);
 			break;
 		case BATT_TECHNOLOGY:
 			battmgr->info.technology = le32_to_cpu(resp->intval.value);
