@@ -32,6 +32,7 @@ struct ath12k_thermal {
 	struct thermal_cooling_device *cdev;
 	/* Serialize thermal operations and hwmon reads */
 	struct mutex lock;
+	bool hwmon_suspended;
 	u32 throttle_state;
 };
 
