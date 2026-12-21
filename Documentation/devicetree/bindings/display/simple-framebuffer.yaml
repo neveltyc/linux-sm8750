@@ -76,8 +76,30 @@ properties:
   clocks:
     description: List of clocks used by the framebuffer.
 
+  interconnects:
+    description:
+      Memory paths used by the display hardware to scan out the framebuffer.
+
+  interconnect-names:
+    description: Names of the memory paths, in the same order as interconnects.
+
+  operating-points-v2:
+    description:
+      Bandwidth that the scanout set up by the firmware needs on the paths
+      given by interconnects, until a driver for the display hardware takes
+      over. The operating point with the highest opp-peak-kBps on the first
+      path is used.
+
+  opp-table:
+    type: object
+
   power-domains:
     description: List of power domains used by the framebuffer.
+
+  required-opps:
+    description:
+      Minimum performance states needed to preserve firmware scanout,
+      in the same order as power-domains.
 
   width:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -159,6 +181,10 @@ required:
   # The binding requires also reg, width, height, stride and format,
   # but usually they will be filled by the bootloader.
   - compatible
+
+dependencies:
+  operating-points-v2:
+    - interconnects
 
 allOf:
   - if:
