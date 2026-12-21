@@ -2305,6 +2305,10 @@ void msm_dp_ctrl_handle_sink_request(struct msm_dp_ctrl *msm_dp_ctrl,
 	}
 
 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+	/* An HPD pulse can outlive a failed stream enable. */
+	if (!ctrl->link_clks_on)
+		return;
+
 	sink_request = ctrl->link->sink_request;
 
 	if (sink_request & DP_TEST_LINK_PHY_TEST_PATTERN) {
@@ -2481,7 +2485,9 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 		 */
 		msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
 
-		msm_dp_ctrl_deinitialize_mainlink(ctrl, panel);
+		/* A failed rate change may have left the link clocks off. */
+		if (ctrl->link_clks_on)
+			msm_dp_ctrl_deinitialize_mainlink(ctrl, panel);
 		rc = -ECONNRESET;
 	}
 
@@ -2595,7 +2601,7 @@ int msm_dp_ctrl_prepare_stream_on(struct msm_dp_ctrl *msm_dp_ctrl,
 	if (force_link_train || !msm_dp_ctrl_channel_eq_ok(ctrl)) {
 		/* stop any active training pattern before restarting training */
 		msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
-		msm_dp_ctrl_link_retrain(ctrl, panel);
+		ret = msm_dp_ctrl_link_retrain(ctrl, panel);
 	}
 
 	/* stop txing train pattern to end link training */

@@ -62,6 +62,7 @@ struct msm_dp_display_private {
 	/* state variables */
 	bool core_initialized;
 	bool phy_initialized;
+	bool stream_pm_held;
 	bool audio_supported;
 
 	struct mutex plugged_lock;
@@ -671,11 +672,14 @@ static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
 	return 0;
 }
 
-static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
+static int msm_dp_display_enable(struct msm_dp_display_private *dp)
 {
 	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
-	int rc = 0;
-	bool force_link_train = false;
+	bool phy_init;
+	int rc;
+
+	if (dp->stream_pm_held)
+		return -EBUSY;
 
 	drm_dbg_dp(dp->drm_dev, "sink_count=%d\n", dp->link->sink_count);
 
@@ -688,37 +692,40 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
 		return rc;
 	}
 
+	/* Keep this reference until post_disable, independently of HPD. */
+	dp->stream_pm_held = true;
+
+	/* Serialize training and its unwind with HPD link maintenance. */
+	guard(mutex)(&dp->plugged_lock);
+
 	if (dp->link->sink_count == 0)
 		return -ENOTCONN;
 
-	if (!msm_dp_display->power_on)
-		msm_dp_display_host_phy_init(dp);
-
+	phy_init = msm_dp_display_host_phy_init(dp);
 	rc = msm_dp_ctrl_on_link(dp->ctrl, dp->panel);
 	if (rc) {
 		DRM_ERROR("Failed link training (rc=%d)\n", rc);
 		// TODO: schedule drm_connector_set_link_status_property()
-		return rc;
+		goto err_phy;
 	}
 
-	return msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, force_link_train);
-}
+	rc = msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, false);
+	if (rc)
+		goto err_link;
 
-static int msm_dp_display_enable(struct msm_dp_display_private *dp,
-				 struct msm_dp_panel *msm_dp_panel)
-{
-	int rc = 0;
-	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
-
-	drm_dbg_dp(dp->drm_dev, "sink_count=%d\n", dp->link->sink_count);
-	if (msm_dp_display->power_on) {
-		drm_dbg_dp(dp->drm_dev, "Link already setup, return\n");
+	rc = msm_dp_ctrl_on_stream(dp->ctrl, dp->panel);
+	if (!rc) {
+		msm_dp_display->power_on = true;
 		return 0;
 	}
 
-	rc = msm_dp_ctrl_on_stream(dp->ctrl, msm_dp_panel);
-	if (!rc)
-		msm_dp_display->power_on = true;
+	/* A video-ready timeout leaves the pixel clock running. */
+	msm_dp_ctrl_off_pixel_clk(dp->ctrl);
+err_link:
+	msm_dp_ctrl_off_link(dp->ctrl, dp->panel);
+err_phy:
+	if (phy_init)
+		msm_dp_display_host_phy_exit(dp);
 
 	return rc;
 }
@@ -1493,15 +1500,11 @@ void msm_dp_display_atomic_enable(struct msm_dp *msm_dp_display,
 
 	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
 
-	rc = msm_dp_display_prepare_link(dp);
+	rc = msm_dp_display_enable(dp);
 	if (rc) {
-		DRM_ERROR("DP display prepare failed, rc=%d\n", rc);
+		DRM_ERROR("DP display enable failed, rc=%d\n", rc);
 		return;
 	}
-
-	rc = msm_dp_display_enable(dp, dp->panel);
-	if (rc)
-		DRM_ERROR("DP display enable failed, rc=%d\n", rc);
 
 	rc = msm_dp_display_post_enable(msm_dp_display);
 	if (rc) {
@@ -1539,6 +1542,10 @@ static void msm_dp_display_unprepare(struct msm_dp_display_private *dp)
 {
 	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
 
+	if (!dp->stream_pm_held)
+		return;
+
+	dp->stream_pm_held = false;
 	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
 
 	drm_dbg_dp(dp->drm_dev, "type=%d Done\n", msm_dp_display->connector_type);
