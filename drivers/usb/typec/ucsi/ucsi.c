@@ -7,6 +7,7 @@
  */
 
 #include <linux/completion.h>
+#include <linux/of.h>
 #include <linux/property.h>
 #include <linux/device.h>
 #include <linux/module.h>
@@ -853,6 +854,8 @@ static int ucsi_get_connector_status(struct ucsi_connector *con, bool conn_ack)
 
 	ret = ucsi_send_command_common(con->ucsi, command, &con->status, size,
 				       NULL, 0, conn_ack);
+	if (ret >= 0 && con->ucsi->ops->connector_status)
+		con->ucsi->ops->connector_status(con);
 
 	return ret < 0 ? ret : 0;
 }
@@ -1308,12 +1311,21 @@ static int ucsi_register_partner(struct ucsi_connector *con)
 	return 0;
 }
 
+static void ucsi_set_mode(struct ucsi_connector *con, int mode)
+{
+	/* The external owner also controls AUX routing during disconnect. */
+	if (con->ucsi->quirks & UCSI_EXTERNAL_MUX_MODE)
+		return;
+
+	typec_set_mode(con->port, mode);
+}
+
 static void ucsi_unregister_partner(struct ucsi_connector *con)
 {
 	if (!con->partner)
 		return;
 
-	typec_set_mode(con->port, TYPEC_STATE_SAFE);
+	ucsi_set_mode(con, TYPEC_STATE_SAFE);
 	if (con->ucsi->ops->remove_partner_altmodes)
 		con->ucsi->ops->remove_partner_altmodes(con);
 
@@ -1350,15 +1362,15 @@ static void ucsi_partner_change(struct ucsi_connector *con)
 	if (UCSI_CONSTAT(con, CONNECTED)) {
 		switch (UCSI_CONSTAT(con, PARTNER_TYPE)) {
 		case UCSI_CONSTAT_PARTNER_TYPE_DEBUG:
-			typec_set_mode(con->port, TYPEC_MODE_DEBUG);
+			ucsi_set_mode(con, TYPEC_MODE_DEBUG);
 			break;
 		case UCSI_CONSTAT_PARTNER_TYPE_AUDIO:
-			typec_set_mode(con->port, TYPEC_MODE_AUDIO);
+			ucsi_set_mode(con, TYPEC_MODE_AUDIO);
 			break;
 		default:
 			if (UCSI_CONSTAT(con, PARTNER_FLAG_USB) &&
 			    !UCSI_CONSTAT(con, PARTNER_FLAG_ALT_MODE))
-				typec_set_mode(con->port, TYPEC_STATE_USB);
+				ucsi_set_mode(con, TYPEC_STATE_USB);
 		}
 
 		if (((con->ucsi->version >= UCSI_VERSION_3_0 &&
@@ -1471,9 +1483,6 @@ static void ucsi_handle_connector_change(struct work_struct *work)
 	}
 
 	trace_ucsi_connector_change(con->num, con);
-
-	if (ucsi->ops->connector_status)
-		ucsi->ops->connector_status(con);
 
 	change = UCSI_CONSTAT(con, CHANGE);
 	role = UCSI_CONSTAT(con, PWR_DIR);
@@ -1807,6 +1816,14 @@ static struct fwnode_handle *ucsi_find_fwnode(struct ucsi_connector *con)
 	u32 port;
 
 	device_for_each_child_node(con->ucsi->dev, fwnode) {
+		/*
+		 * A device tree node may describe more than its connectors.
+		 * Only the usb-c-connector children are UCSI connectors.
+		 */
+		if (is_of_node(fwnode) &&
+		    !fwnode_device_is_compatible(fwnode, "usb-c-connector"))
+			continue;
+
 		ret = fwnode_property_read_u32(fwnode, "reg", &port);
 		if (ret < 0) {
 			if (i == con->num)
@@ -1931,9 +1948,6 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
 		dev_err(ucsi->dev, "con%d: failed to get status\n", con->num);
 		goto out;
 	}
-
-	if (ucsi->ops->connector_status)
-		ucsi->ops->connector_status(con);
 
 	switch (UCSI_CONSTAT(con, PARTNER_TYPE)) {
 	case UCSI_CONSTAT_PARTNER_TYPE_UFP:
@@ -2436,16 +2450,26 @@ void ucsi_unregister(struct ucsi *ucsi)
 	/* Disable notifications */
 	ucsi->ops->async_control(ucsi, cmd);
 
-	if (!ucsi->connector)
-		return;
+	/*
+	 * The transport may register this instance again, after a restart of
+	 * the PPM for one. Until ucsi_init() has allocated the connectors anew,
+	 * a connector change must be treated as early, not indexed into them.
+	 */
+	ucsi->ntfy = 0;
 
-	for (i = 0; i < ucsi->cap.num_connectors; i++) {
-		cancel_work_sync(&ucsi->connector[i].work);
-		ucsi_unregister_port(&ucsi->connector[i]);
-		lockdep_unregister_key(&ucsi->connector[i].lock_key);
+	if (ucsi->connector) {
+		for (i = 0; i < ucsi->cap.num_connectors; i++) {
+			cancel_work_sync(&ucsi->connector[i].work);
+			ucsi_unregister_port(&ucsi->connector[i]);
+			lockdep_unregister_key(&ucsi->connector[i].lock_key);
+		}
+
+		kfree(ucsi->connector);
+		ucsi->connector = NULL;
 	}
 
-	kfree(ucsi->connector);
+	/* An event whose work was cancelled above was never acknowledged */
+	clear_bit(EVENT_PENDING, &ucsi->flags);
 }
 EXPORT_SYMBOL_GPL(ucsi_unregister);
 
@@ -2465,3 +2489,7 @@ module_exit(ucsi_module_exit);
 MODULE_AUTHOR("Heikki Krogerus <heikki.krogerus@linux.intel.com>");
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("USB Type-C Connector System Software Interface driver");
+
+#if IS_ENABLED(CONFIG_UCSI_KUNIT_TEST)
+#include "ucsi_test.c"
+#endif
