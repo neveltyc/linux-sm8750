@@ -202,6 +202,8 @@ config BACKLIGHT_KTD2801
 config BACKLIGHT_KTZ8866
 	tristate "Backlight Driver for Kinetic KTZ8866"
 	depends on I2C
+	depends on LEDS_CLASS
+	depends on REGULATOR
 	select REGMAP_I2C
 	help
 		Say Y to enable the backlight driver for the Kinetic KTZ8866
@@ -214,6 +216,17 @@ config BACKLIGHT_SY7758
 	help
 	  Say Y to enable the backlight driver for the Silergy SY7758
 	  backlight controller found in Ayaneo Pocket S2.
+
+config BACKLIGHT_KTZ8866_KUNIT_TEST
+	bool "KUnit tests for KTZ8866" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && BACKLIGHT_KTZ8866=y
+	default KUNIT_ALL_TESTS
+	help
+	  Test register errors, enable state transitions, the boot brightness
+	  and a secondary chip using simulated regmap buses. Check that failed
+	  writes are reported and cannot enable stale brightness, without
+	  requiring a physical backlight. These tests do not validate board
+	  power, I2C, HWEN or probe ordering.
 
 config BACKLIGHT_LM3533
 	tristate "Backlight Driver for LM3533"
