@@ -132,6 +132,7 @@ config USB_DWC3_QCOM
 	depends on ARCH_QCOM || COMPILE_TEST
 	depends on EXTCON || !EXTCON
 	depends on OF
+	depends on PHY_QCOM_QMP_COMBO || !PHY_QCOM_QMP_COMBO
 	default USB_DWC3
 	help
 	  Some Qualcomm SoCs use DesignWare Core IP for USB2/3
@@ -139,6 +140,16 @@ config USB_DWC3_QCOM
 	  This driver also handles Qscratch wrapper which is needed
 	  for peripheral mode support.
 	  Say 'Y' or 'M' if you have one such device.
+
+config USB_DWC3_QCOM_KUNIT_TEST
+	bool "Qualcomm DWC3 PHY transition tests" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && USB_DWC3_QCOM=y && USB_DWC3_DUAL_ROLE && PM_SLEEP
+	default KUNIT_ALL_TESTS
+	help
+	  Exercise PHY transitions across system sleep and failed USB role
+	  restarts, including an xHCI device whose probe has not completed.
+	  Hardware-facing role operations are replaced with test doubles;
+	  the controller and PHY transition paths run unchanged.
 
 config USB_DWC3_IMX8MP
 	tristate "NXP iMX8MP Platform"
