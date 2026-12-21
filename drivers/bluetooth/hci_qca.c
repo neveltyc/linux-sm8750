@@ -1453,17 +1453,18 @@ static int peri_set_baudrate(struct hci_uart *hu, unsigned int baudrate)
 	struct qca_data *qca = hu->priv;
 	struct sk_buff *skb;
 	u8 cmd[] = { 0x31, 0x00, 0, 0, 0x02, 0x02, 0x00 };
+	int ret;
 
 	put_unaligned_le16(QCA_PERI_BAUD_OPCODE, cmd + 2);
 
 	cmd[6] = qca_get_baudrate_value(baudrate);
 
-	if(!hu->serdev) {
+	if (!hu->serdev)
 		return -ENODEV;
-	}
 
-	if (send_hci_ibs_cmd(HCI_IBS_WAKE_IND, hu) < 0)
-		return -1;
+	ret = send_hci_ibs_cmd(HCI_IBS_WAKE_IND, hu);
+	if (ret)
+		return ret;
 
 	msleep(10);
 
