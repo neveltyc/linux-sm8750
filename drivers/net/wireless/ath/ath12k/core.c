@@ -224,6 +224,7 @@ int ath12k_core_resume_early(struct ath12k_base *ab)
 		return ret;
 
 	reinit_completion(&ab->restart_completed);
+	WRITE_ONCE(ab->resuming, true);
 	ret = ath12k_hif_power_up(ab);
 	if (ret)
 		ath12k_warn(ab, "failed to power up hif during resume: %d\n", ret);
@@ -243,6 +244,7 @@ int ath12k_core_resume(struct ath12k_base *ab)
 
 	time_left = wait_for_completion_timeout(&ab->restart_completed,
 						ATH12K_RESET_TIMEOUT_HZ);
+	WRITE_ONCE(ab->resuming, false);
 	if (time_left == 0) {
 		ath12k_warn(ab, "timeout while waiting for restart complete");
 		return -ETIMEDOUT;
@@ -1004,6 +1006,10 @@ static int ath12k_core_start(struct ath12k_base *ab)
 		}
 	}
 
+	/* Failure only leaves the firmware default in place. */
+	if (ab->hw_params->disable_async_sbs)
+		ath12k_wmi_disable_async_sbs(ab);
+
 	ret = ath12k_dp_tx_htt_h2t_ver_req_msg(ab);
 	if (ret) {
 		ath12k_err(ab, "failed to send htt version request message: %d\n",
@@ -1348,7 +1354,15 @@ static void ath12k_core_trigger_partner(struct ath12k_base *ab)
 int ath12k_core_qmi_firmware_ready(struct ath12k_base *ab)
 {
 	struct ath12k_hw_group *ag = ath12k_ab_to_ag(ab);
-	int ret, i;
+	int ret, i, gen;
+
+	/* firmware instance this bring-up belongs to */
+	gen = atomic_read(&ab->fw_generation);
+
+	if (!ab->hal.srng_config) {
+		ath12k_err(ab, "hal is not initialised, refusing firmware bring-up\n");
+		return -EINVAL;
+	}
 
 	ret = ath12k_core_start_firmware(ab, ab->fw_mode);
 	if (ret) {
@@ -1414,7 +1428,12 @@ err_deinit:
 	mutex_unlock(&ag->mutex);
 
 err_firmware_stop:
-	ath12k_qmi_firmware_stop(ab);
+	/* A crash mid bring-up swapped the target; do not stop the new instance. */
+	if (atomic_read(&ab->fw_generation) != gen)
+		ath12k_warn(ab, "firmware restarted during bring-up (gen %d -> %d), not stopping the new instance\n",
+			    gen, atomic_read(&ab->fw_generation));
+	else
+		ath12k_qmi_firmware_stop(ab);
 
 exit:
 	return ret;
@@ -1445,16 +1464,18 @@ static int ath12k_core_reconfigure_on_crash(struct ath12k_base *ab)
 	clear_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 
 	ret = ath12k_core_qmi_firmware_ready(ab);
-	if (ret)
-		goto err_hal_srng_deinit;
+	if (ret) {
+		/* Keep the HAL: the next FW_READY retries through ath12k_ce_init_pipes(),
+		 * which needs it.
+		 */
+		ath12k_warn(ab, "crash recovery failed, keeping hal for retry: %d\n",
+			    ret);
+		return ret;
+	}
 
 	clear_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
 
 	return 0;
-
-err_hal_srng_deinit:
-	ath12k_hal_srng_deinit(ab);
-	return ret;
 }
 
 static void ath12k_rfkill_work(struct work_struct *work)
@@ -1719,6 +1740,10 @@ static void ath12k_core_reset(struct work_struct *work)
 	struct ath12k_hw_group *ag = ab->ag;
 	int reset_count, fail_cont_count, i;
 	long time_left;
+
+	/* The new MHI devices are probed only after the system resume */
+	if (READ_ONCE(ab->resuming))
+		complete(&ab->restart_completed);
 
 	if (!(test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags))) {
 		ath12k_warn(ab, "ignore reset dev flags 0x%lx\n", ab->dev_flags);

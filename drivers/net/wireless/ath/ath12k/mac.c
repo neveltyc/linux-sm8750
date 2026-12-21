@@ -1096,8 +1096,8 @@ static int ath12k_mac_txpower_recalc(struct ath12k *ar)
 	return 0;
 
 fail:
-	ath12k_warn(ar->ab, "failed to recalc txpower limit %d using pdev param %d: %d\n",
-		    txpower / 2, param, ret);
+	ath12k_warn(ar->ab, "failed to recalc txpower limit 0x%x using pdev param %d: %d\n",
+		    txpower, param, ret);
 	return ret;
 }
 
@@ -5791,6 +5791,11 @@ int ath12k_mac_op_hw_scan(struct ieee80211_hw *hw,
 
 	lockdep_assert_wiphy(hw->wiphy);
 
+	for_each_ar(ah, ar, i) {
+		if (test_bit(ATH12K_FLAG_RECOVERY, &ar->ab->dev_flags))
+			return -EBUSY;
+	}
+
 	chan_list = kzalloc_objs(*chan_list, hw_req->req.n_channels);
 	if (!chan_list)
 		return -ENOMEM;
@@ -5839,6 +5844,9 @@ abort:
 				continue;
 
 			ar = arvif->ar;
+			if (!ar)
+				continue;
+
 			if (ar->scan.arvif == arvif) {
 				wiphy_work_cancel(hw->wiphy, &ar->scan.vdev_clean_wk);
 				spin_lock_bh(&ar->data_lock);
@@ -5880,6 +5888,7 @@ void ath12k_mac_op_cancel_hw_scan(struct ieee80211_hw *hw,
 		ath12k_scan_abort(ar);
 
 		cancel_delayed_work_sync(&ar->scan.timeout);
+		wiphy_work_flush(hw->wiphy, &ar->scan.vdev_clean_wk);
 	}
 }
 EXPORT_SYMBOL(ath12k_mac_op_cancel_hw_scan);
@@ -11485,7 +11494,8 @@ ath12k_mac_vdev_start_restart(struct ath12k_link_vif *arvif,
 						   &arvif->reg_tpc_info);
 	}
 
-	ar->num_started_vdevs++;
+	if (!restart)
+		ar->num_started_vdevs++;
 	ath12k_dbg(ab, ATH12K_DBG_MAC,  "vdev %pM started, vdev_id %d\n",
 		   ahvif->vif->addr, arvif->vdev_id);
 
@@ -14868,6 +14878,30 @@ static int ath12k_mac_setup_register(struct ath12k *ar,
 	return 0;
 }
 
+/* Some devices have no usable address in their OTP and report an all-zero
+ * one in WMI_READY; the platform then provides it through system firmware,
+ * e.g. the devicetree node of the PCI function. If it does not, use a random
+ * address so that the interface can still be brought up.
+ */
+static void ath12k_mac_get_fw_mac_addr(struct ath12k_base *ab)
+{
+	u8 mac_addr[ETH_ALEN] = {};
+
+	if (is_valid_ether_addr(ab->mac_addr))
+		return;
+
+	if (device_get_mac_address(ab->dev, mac_addr) ||
+	    !is_valid_ether_addr(mac_addr)) {
+		ath12k_warn(ab, "no valid MAC address from device or system firmware, using a random one\n");
+		eth_random_addr(ab->mac_addr);
+		return;
+	}
+
+	ath12k_dbg(ab, ATH12K_DBG_BOOT, "using mac address %pM from system firmware\n",
+		   mac_addr);
+	ether_addr_copy(ab->mac_addr, mac_addr);
+}
+
 static int ath12k_mac_hw_register(struct ath12k_hw *ah)
 {
 	struct ieee80211_hw *hw = ah->hw;
@@ -14902,6 +14936,7 @@ static int ath12k_mac_hw_register(struct ath12k_hw *ah)
 		if (ar->ab->pdevs_macaddr_valid) {
 			ether_addr_copy(ar->mac_addr, pdev->mac_addr);
 		} else {
+			ath12k_mac_get_fw_mac_addr(ar->ab);
 			ether_addr_copy(ar->mac_addr, ar->ab->mac_addr);
 			ar->mac_addr[4] += ar->pdev_idx;
 		}
