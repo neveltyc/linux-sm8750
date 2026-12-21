@@ -21,7 +21,6 @@
 #include "camss.h"
 #include "camss-csid.h"
 #include "camss-csid-gen3.h"
-#include "camss-isp-debug.h"
 
 /* Reset and Command Registers */
 #define CSID_RST_CFG				0xC
@@ -619,7 +618,6 @@ static void __csid_configure_ipp_stream(struct csid_device *csid, u8 enable,
 		writel(0, csid->base + CSID_IPP_IRQ_MASK);
 		val = readl(csid->base + CSID_TOP_IRQ_MASK) & ~CSID_IPP_TOP_IRQ;
 		writel(val, csid->base + CSID_TOP_IRQ_MASK);
-		camss_isp_set_live(CAMSS_ISP_CSID, NULL);
 		val = readl(csid->base + CSID_IPP_CFG0) & ~RDI_CFG0_EN;
 		writel(val, csid->base + CSID_IPP_CFG0);
 		return;
@@ -649,8 +647,6 @@ static void __csid_configure_ipp_stream(struct csid_device *csid, u8 enable,
 	writel(1, csid->base + CSID_IPP_IRQ_SUBSAMPLE_PATTERN);
 	writel(0, csid->base + CSID_IPP_IRQ_SUBSAMPLE_PERIOD);
 	writel(0, csid->base + CSID_IPP_IRQ_MASK);
-
-	camss_isp_apply_script(CAMSS_ISP_CSID, csid->base);
 	camss_frame_reset(csid->camss, csid->id, CSID_IPP_PORT,
 			  csid_read_timestamp(csid, CSID_IPP_CURRENT_SOF),
 			  csid_read_timestamp(csid, CSID_IPP_CURRENT_EOF));
@@ -663,8 +659,6 @@ static void __csid_configure_ipp_stream(struct csid_device *csid, u8 enable,
 
 	val = readl(csid->base + CSID_IPP_CFG0) | RDI_CFG0_EN;
 	writel(val, csid->base + CSID_IPP_CFG0);
-
-	camss_isp_set_live(CAMSS_ISP_CSID, csid->base);
 }
 
 static void csid_configure_stream(struct csid_device *csid, u8 enable)

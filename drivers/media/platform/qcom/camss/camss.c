@@ -28,7 +28,6 @@
 #include <media/v4l2-fwnode.h>
 
 #include "camss.h"
-#include "camss-isp-debug.h"
 
 #define CAMSS_CLOCK_MARGIN_NUMERATOR 105
 #define CAMSS_CLOCK_MARGIN_DENOMINATOR 100
@@ -6032,9 +6031,6 @@ static int camss_probe(struct platform_device *pdev)
 
 	camss->res = of_device_get_match_data(dev);
 
-	if (camss->res->version == CAMSS_8750)
-		camss_isp_debug_init();
-
 	atomic_set(&camss->ref_count, 0);
 	camss->dev = dev;
 	platform_set_drvdata(pdev, camss);
@@ -6180,9 +6176,6 @@ static void camss_remove(struct platform_device *pdev)
 		camss_delete(camss);
 
 	camss_genpd_cleanup(camss);
-
-	if (camss->res->version == CAMSS_8750)
-		camss_isp_debug_exit();
 }
 
 static const struct camss_resources kaanapali_resources = {

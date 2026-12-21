@@ -11,7 +11,6 @@
 #include <linux/iopoll.h>
 
 #include "camss.h"
-#include "camss-isp-debug.h"
 #include "camss-vfe.h"
 
 #define IS_VFE_980(vfe)		((vfe)->camss->res->version == CAMSS_8750)
@@ -492,12 +491,9 @@ static void vfe_pix_start(struct vfe_device *vfe, struct vfe_line *line)
 	vfe_isp_update(vfe, line);
 	vfe_pix_scaler_config(vfe, line);
 	vfe_pix_crc_config(vfe, &line->crop);
-	camss_isp_apply_script(CAMSS_ISP_VFE, vfe->base);
 
 	vfe_pix_wm_start(vfe, FD_Y_WM, pix->width, pix->height, stride);
 	vfe_pix_wm_start(vfe, FD_C_WM, pix->width, pix->height / 2, stride);
-
-	camss_isp_set_live(CAMSS_ISP_VFE, vfe->base);
 }
 
 static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
@@ -543,7 +539,6 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 {
 	if (wm == VFE_LINE_PIX && !vfe_is_lite(vfe)) {
-		camss_isp_set_live(CAMSS_ISP_VFE, NULL);
 		writel(0, vfe->base + VFE_BUS_WM_CFG(FD_Y_WM));
 		writel(0, vfe->base + VFE_BUS_WM_CFG(FD_C_WM));
 		return;
