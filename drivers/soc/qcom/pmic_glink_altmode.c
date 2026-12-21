@@ -23,7 +23,10 @@
 
 #include <linux/soc/qcom/pmic_glink.h>
 
-#define PMIC_GLINK_MAX_PORTS	3
+#if IS_ENABLED(CONFIG_QCOM_PMIC_GLINK_ALTMODE_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
+
 
 #define USBC_SC8180X_NOTIFY_IND	0x13
 #define USBC_CMD_WRITE_REQ      0x15
@@ -121,6 +124,8 @@ struct pmic_glink_altmode_port {
 	u8 hpd_state;
 	u8 hpd_irq;
 	u8 mux_ctrl;
+	bool hpd_connected;
+	unsigned int orientation_epoch;
 };
 
 #define work_to_altmode(w) container_of((w), struct pmic_glink_altmode, enable_work)
@@ -141,11 +146,21 @@ struct pmic_glink_altmode {
 	struct pmic_glink_altmode_port ports[PMIC_GLINK_MAX_PORTS];
 };
 
+static void pmic_glink_altmode_queue(struct pmic_glink_altmode *altmode,
+				     struct work_struct *work)
+{
+	queue_work(system_freezable_wq, work);
+}
+
 static int pmic_glink_altmode_request(struct pmic_glink_altmode *altmode, u32 cmd, u32 arg)
 {
 	struct usbc_write_req req = {};
 	unsigned long left;
 	int ret;
+
+#if IS_ENABLED(CONFIG_QCOM_PMIC_GLINK_ALTMODE_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(pmic_glink_altmode_request, altmode, cmd, arg);
+#endif
 
 	/*
 	 * The USBC_CMD_WRITE_REQ ack doesn't identify the request, so wait for
@@ -174,28 +189,34 @@ static int pmic_glink_altmode_request(struct pmic_glink_altmode *altmode, u32 cm
 	return 0;
 }
 
-static void pmic_glink_altmode_enable_dp(struct pmic_glink_altmode *altmode,
-					 struct pmic_glink_altmode_port *port,
-					 u8 mode, bool hpd_state,
-					 bool hpd_irq)
+static int pmic_glink_altmode_enable_dp(struct pmic_glink_altmode *altmode,
+				      struct pmic_glink_altmode_port *port,
+				      u8 mode, bool hpd_state, bool hpd_irq)
 {
 	struct typec_displayport_data dp_data = {};
 	int ret;
+
+	if (mode > DP_PIN_ASSIGN_F) {
+		dev_err(altmode->dev, "invalid DP pin assignment index: %u\n", mode);
+		return -EINVAL;
+	}
 
 	dp_data.status = DP_STATUS_ENABLED;
 	if (hpd_state)
 		dp_data.status |= DP_STATUS_HPD_STATE;
 	if (hpd_irq)
 		dp_data.status |= DP_STATUS_IRQ_HPD;
-	dp_data.conf = DP_CONF_SET_PIN_ASSIGN(mode);
+	dp_data.conf = DP_CONF_SET_PIN_ASSIGN(BIT(mode));
 
 	port->state.alt = &port->dp_alt;
 	port->state.data = &dp_data;
 	port->state.mode = TYPEC_MODAL_STATE(mode);
 
 	ret = typec_mux_set(port->typec_mux, &port->state);
-	if (ret)
+	if (ret) {
 		dev_err(altmode->dev, "failed to switch mux to DP: %d\n", ret);
+		return ret;
+	}
 
 	port->retimer_state.alt = &port->dp_alt;
 	port->retimer_state.data = &dp_data;
@@ -204,6 +225,8 @@ static void pmic_glink_altmode_enable_dp(struct pmic_glink_altmode *altmode,
 	ret = typec_retimer_set(port->typec_retimer, &port->retimer_state);
 	if (ret)
 		dev_err(altmode->dev, "failed to setup retimer to DP: %d\n", ret);
+
+	return ret;
 }
 
 static void pmic_glink_altmode_enable_tbt(struct pmic_glink_altmode *altmode,
@@ -346,13 +369,43 @@ static void pmic_glink_altmode_safe(struct pmic_glink_altmode *altmode,
 		dev_err(altmode->dev, "failed to setup retimer to USB: %d\n", ret);
 }
 
+static int pmic_glink_altmode_set_orientation(struct pmic_glink_altmode_port *port)
+{
+	struct pmic_glink_altmode *altmode = port->altmode;
+	struct pmic_glink_orientation *shared;
+
+	shared = pmic_glink_get_orientation(altmode->client, port->index);
+	if (!shared)
+		return -EINVAL;
+
+	guard(mutex)(&shared->lock);
+	if (!pmic_glink_orientation_sync(shared, port->orientation_epoch))
+		return -ENOTCONN;
+	pmic_glink_orientation_update(shared, port->orientation, true);
+	if (shared->gpio != TYPEC_ORIENTATION_NONE &&
+	    shared->gpio != port->orientation && !shared->warned) {
+		dev_warn(altmode->dev,
+			 "port %u: GPIO orientation %u differs from altmode %u; using altmode\n",
+			 port->index, shared->gpio, port->orientation);
+		shared->warned = true;
+	}
+
+	return typec_switch_set(port->typec_switch, port->orientation);
+}
+
 static void pmic_glink_altmode_worker(struct work_struct *work)
 {
 	struct pmic_glink_altmode_port *alt_port = work_to_altmode_port(work);
 	struct pmic_glink_altmode *altmode = alt_port->altmode;
 	enum drm_connector_status conn_status;
+	int ret;
 
-	typec_switch_set(alt_port->typec_switch, alt_port->orientation);
+	ret = pmic_glink_altmode_set_orientation(alt_port);
+	/* The entire notification belongs to the old service generation. */
+	if (ret == -ENOTCONN)
+		goto out_ack;
+	if (ret)
+		dev_err(altmode->dev, "failed to set orientation: %d\n", ret);
 
 	/*
 	 * MUX_CTRL_STATE_DP4LN/USB3_DP may only be set if SVID=DP, but we need
@@ -362,12 +415,16 @@ static void pmic_glink_altmode_worker(struct work_struct *work)
 	if (alt_port->svid == USB_TYPEC_DP_SID) {
 		if (alt_port->mux_ctrl == MUX_CTRL_STATE_NO_CONN) {
 			pmic_glink_altmode_safe(altmode, alt_port);
-		} else {
-			pmic_glink_altmode_enable_dp(altmode, alt_port,
-						     alt_port->mode,
-						     alt_port->hpd_state,
-						     alt_port->hpd_irq);
+		} else if (!ret) {
+			ret = pmic_glink_altmode_enable_dp(altmode, alt_port,
+							 alt_port->mode,
+							 alt_port->hpd_state,
+							 alt_port->hpd_irq);
 		}
+
+		/* Preserve disconnect notification even if routing cleanup failed. */
+		if (ret && alt_port->hpd_state)
+			goto out_ack;
 
 		if (alt_port->hpd_state)
 			conn_status = connector_status_connected;
@@ -375,6 +432,9 @@ static void pmic_glink_altmode_worker(struct work_struct *work)
 			conn_status = connector_status_disconnected;
 
 		drm_aux_hpd_bridge_notify(&alt_port->bridge->dev, conn_status);
+		alt_port->hpd_connected = conn_status == connector_status_connected;
+	} else if (ret) {
+		/* Still report HPD low below: the port has left DisplayPort */
 	} else if (alt_port->mux_ctrl == MUX_CTRL_STATE_TUNNELING) {
 		if (alt_port->svid == USB_TYPEC_TBT_SID)
 			pmic_glink_altmode_enable_tbt(altmode, alt_port);
@@ -390,6 +450,13 @@ static void pmic_glink_altmode_worker(struct work_struct *work)
 		pmic_glink_altmode_safe(altmode, alt_port);
 	}
 
+	if (alt_port->svid != USB_TYPEC_DP_SID && alt_port->hpd_connected) {
+		drm_aux_hpd_bridge_notify(&alt_port->bridge->dev,
+					  connector_status_disconnected);
+		alt_port->hpd_connected = false;
+	}
+
+out_ack:
 	pmic_glink_altmode_request(altmode, ALTMODE_PAN_ACK, alt_port->index);
 }
 
@@ -446,12 +513,14 @@ static void pmic_glink_altmode_sc8180xp_notify(struct pmic_glink_altmode *altmod
 	}
 
 	alt_port = &altmode->ports[port];
+	alt_port->orientation_epoch =
+		atomic_read(&pmic_glink_get_orientation(altmode->client, port)->epoch);
 	alt_port->orientation = pmic_glink_altmode_orientation(orientation);
 	alt_port->svid = svid;
 	alt_port->mode = mode;
 	alt_port->hpd_state = hpd_state;
 	alt_port->hpd_irq = hpd_irq;
-	queue_work(system_freezable_wq, &alt_port->work);
+	pmic_glink_altmode_queue(altmode, &alt_port->work);
 }
 
 #define SC8280XP_DPAM_MASK	0x3f
@@ -485,6 +554,8 @@ static void pmic_glink_altmode_sc8280xp_notify(struct pmic_glink_altmode *altmod
 	}
 
 	alt_port = &altmode->ports[port];
+	alt_port->orientation_epoch =
+		atomic_read(&pmic_glink_get_orientation(altmode->client, port)->epoch);
 	alt_port->orientation = pmic_glink_altmode_orientation(orientation);
 	alt_port->svid = svid;
 	alt_port->mux_ctrl = notify->mux_ctrl;
@@ -502,7 +573,7 @@ static void pmic_glink_altmode_sc8280xp_notify(struct pmic_glink_altmode *altmod
 		alt_port->tbt_data = *tbt;
 	}
 
-	queue_work(system_freezable_wq, &alt_port->work);
+	pmic_glink_altmode_queue(altmode, &alt_port->work);
 }
 
 static void pmic_glink_altmode_callback(const void *data, size_t len, void *priv)
@@ -543,6 +614,23 @@ static void pmic_glink_altmode_put_switch(void *data)
 	typec_switch_put(data);
 }
 
+static void pmic_glink_altmode_disable_work(void *data)
+{
+	struct pmic_glink_altmode *altmode = data;
+	struct pmic_glink_altmode_port *alt_port;
+	unsigned int port;
+
+	disable_work_sync(&altmode->enable_work);
+
+	for (port = 0; port < ARRAY_SIZE(altmode->ports); port++) {
+		alt_port = &altmode->ports[port];
+		if (!alt_port->altmode)
+			continue;
+
+		disable_work_sync(&alt_port->work);
+	}
+}
+
 static void pmic_glink_altmode_enable_worker(struct work_struct *work)
 {
 	struct pmic_glink_altmode *altmode = work_to_altmode(work);
@@ -558,7 +646,7 @@ static void pmic_glink_altmode_pdr_notify(void *priv, int state)
 	struct pmic_glink_altmode *altmode = priv;
 
 	if (state == SERVREG_SERVICE_STATE_UP)
-		schedule_work(&altmode->enable_work);
+		pmic_glink_altmode_queue(altmode, &altmode->enable_work);
 }
 
 static const struct of_device_id pmic_glink_altmode_of_quirks[] = {
@@ -593,10 +681,10 @@ static int pmic_glink_altmode_probe(struct auxiliary_device *adev,
 	init_completion(&altmode->pan_ack);
 	mutex_init(&altmode->lock);
 
-	device_for_each_child_node(dev, fwnode) {
+	device_for_each_named_child_node(dev, fwnode, "connector") {
 		ret = fwnode_property_read_u32(fwnode, "reg", &port);
 		if (ret < 0) {
-			dev_err(dev, "missing reg property of %pOFn\n", fwnode);
+			dev_err(dev, "missing reg property of %pfwP\n", fwnode);
 			fwnode_handle_put(fwnode);
 			return ret;
 		}
@@ -695,6 +783,19 @@ static int pmic_glink_altmode_probe(struct auxiliary_device *adev,
 	if (IS_ERR(altmode->client))
 		return PTR_ERR(altmode->client);
 
+	/*
+	 * Registered after the client, so that on unbind the workers are
+	 * disabled, and any in-flight instance is waited for, before the
+	 * client, the typec handles and the altmode context go away. The
+	 * client callbacks may still fire until the client is released, so
+	 * disable rather than cancel the works to keep them from being
+	 * requeued.
+	 */
+	ret = devm_add_action_or_reset(dev, pmic_glink_altmode_disable_work, altmode);
+	if (ret)
+		return ret;
+
+	dev_set_drvdata(dev, altmode);
 	pmic_glink_client_register(altmode->client);
 
 	return 0;
@@ -716,3 +817,7 @@ module_auxiliary_driver(pmic_glink_altmode_driver);
 
 MODULE_DESCRIPTION("Qualcomm PMIC GLINK Altmode driver");
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_QCOM_PMIC_GLINK_ALTMODE_KUNIT_TEST)
+#include "pmic_glink_altmode_test.c"
+#endif

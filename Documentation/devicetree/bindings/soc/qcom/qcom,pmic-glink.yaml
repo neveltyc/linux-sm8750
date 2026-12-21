@@ -53,6 +53,29 @@ properties:
           - const: qcom,sm8550-pmic-glink
           - const: qcom,pmic-glink
 
+      - description:
+          Devices whose battery manager firmware speaks the SoC protocol but
+          reports the battery current with the opposite sign (positive while
+          discharging), fills the battery power slot with a value that does
+          not follow the battery power, and assigns the charge control
+          request and threshold properties to vendor commands.
+        items:
+          - enum:
+              - oneplus,pad2pro-pmic-glink
+          - const: qcom,sm8750-pmic-glink
+          - const: qcom,sm8550-pmic-glink
+          - const: qcom,pmic-glink
+
+  charge-pumps:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 2
+    maxItems: 2
+    items:
+      maxItems: 1
+    description:
+      Primary and secondary charge pumps, in that order, controlled by the AP
+      for PPS charging on the OnePlus Pad 2 Pro.
+
   '#address-cells':
     const: 1
 
@@ -87,6 +110,17 @@ patternProperties:
 
 required:
   - compatible
+
+allOf:
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: oneplus,pad2pro-pmic-glink
+    then:
+      properties:
+        charge-pumps: false
 
 additionalProperties: false
 
