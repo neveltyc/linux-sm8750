@@ -1313,14 +1313,29 @@ static int cps8601_probe(struct i2c_client *client)
 	mutex_init(&chip->io_lock);
 
 	chip->int_gpiod = devm_gpiod_get(dev, "int", GPIOD_IN);
+	if (IS_ERR(chip->int_gpiod))
+		return dev_err_probe(dev, PTR_ERR(chip->int_gpiod),
+				     "failed to get int GPIO\n");
+
 	chip->sleep_gpiod = devm_gpiod_get(dev, "sleep", GPIOD_OUT_LOW);
+	if (IS_ERR(chip->sleep_gpiod))
+		return dev_err_probe(dev, PTR_ERR(chip->sleep_gpiod),
+				     "failed to get sleep GPIO\n");
+
 	chip->scan_gpiod = devm_gpiod_get(dev, "scan", GPIOD_OUT_LOW);
+	if (IS_ERR(chip->scan_gpiod))
+		return dev_err_probe(dev, PTR_ERR(chip->scan_gpiod),
+				     "failed to get scan GPIO\n");
+
 	chip->off_state_gpiod = devm_gpiod_get(dev, "off-state", GPIOD_OUT_LOW);
+	if (IS_ERR(chip->off_state_gpiod))
+		return dev_err_probe(dev, PTR_ERR(chip->off_state_gpiod),
+				     "failed to get off-state GPIO\n");
+
 	chip->sw_en_gpiod = devm_gpiod_get(dev, "sw-en", GPIOD_OUT_LOW);
-	if (IS_ERR(chip->int_gpiod) || IS_ERR(chip->sleep_gpiod) ||
-	    IS_ERR(chip->scan_gpiod) || IS_ERR(chip->off_state_gpiod) ||
-	    IS_ERR(chip->sw_en_gpiod))
-		return dev_err_probe(dev, -EINVAL, "control gpio missing\n");
+	if (IS_ERR(chip->sw_en_gpiod))
+		return dev_err_probe(dev, PTR_ERR(chip->sw_en_gpiod),
+				     "failed to get sw-en GPIO\n");
 
 	device_property_read_u32(dev, "oplus,ocp-threshold", &chip->ocp_uv);
 	device_property_read_u32(dev, "oplus,ovp-threshold", &chip->ovp_uv);
