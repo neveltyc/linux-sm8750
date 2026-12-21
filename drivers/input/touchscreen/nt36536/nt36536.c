@@ -1608,7 +1608,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 		ret = drm_panel_add_follower(&client->dev,
 					     &ts->panel_follower);
 		if (ret) {
-			NVT_ERR("failed to add panel follower: %d\n", ret);
+			dev_err_probe(&client->dev, ret, "failed to add panel follower\n");
 			goto err_destroy_workqueues;
 		}
 		ts->panel_follower_registered = true;
