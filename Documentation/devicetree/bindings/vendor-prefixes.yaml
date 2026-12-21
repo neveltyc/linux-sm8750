@@ -325,6 +325,8 @@ patternProperties:
     description: Chefree Technology Corp.
   "^chipidea,.*":
     description: Chipidea, Inc
+  "^chipnext,.*":
+    description: Chipnext Technology Inc.
   "^chipone,.*":
     description: ChipOne
   "^chipspark,.*":
@@ -1174,6 +1176,8 @@ patternProperties:
     description: Macronix International Co., Ltd.
   "^myir,.*":
     description: MYIR Tech Limited
+  "^nanosic,.*":
+    description: Nanosic Technology Co., Ltd.
   "^national,.*":
     description: National Semiconductor
   "^neardi,.*":
@@ -1283,6 +1287,8 @@ patternProperties:
     description: OpenRISC.io
   "^openwrt,.*":
     description: OpenWrt
+  "^oplus,.*":
+    description: OPlus
   "^option,.*":
     description: Option NV
   "^optologic,.*":
@@ -1587,6 +1593,8 @@ patternProperties:
     description: SKOV A/S
   "^skyworks,.*":
     description: Skyworks Solutions, Inc.
+  "^smartsens,.*":
+    description: SmartSens Technology Co., Ltd.
   "^smartfiber,.*":
     description: ShenZhen Smartfiber Technology Co, Ltd.
   "^smartlabs,.*":
@@ -1617,6 +1625,8 @@ patternProperties:
     description: Sophos Ltd.
   "^sourceparts,.*":
     description: Source Parts Inc.
+  "^southchip,.*":
+    description: Southchip Semiconductor Technology (Shanghai) Co., Ltd.
   "^spacemit,.*":
     description: SpacemiT (Hangzhou) Technology Co. Ltd
   "^spansion,.*":
