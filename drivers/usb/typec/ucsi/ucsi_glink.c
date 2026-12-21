@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/usb/typec_mux.h>
@@ -14,7 +15,6 @@
 #include <linux/soc/qcom/pmic_glink.h>
 #include "ucsi.h"
 
-#define PMIC_GLINK_MAX_PORTS		3
 
 #define UCSI_BUF_V1_SIZE		(UCSI_MESSAGE_OUT + (UCSI_MESSAGE_OUT - UCSI_MESSAGE_IN))
 #define UCSI_BUF_V2_SIZE		(UCSIv2_MESSAGE_OUT + (UCSIv2_MESSAGE_OUT - UCSI_MESSAGE_IN))
@@ -64,6 +64,7 @@ struct pmic_glink_ucsi {
 	struct device *dev;
 
 	struct gpio_desc *port_orientation[PMIC_GLINK_MAX_PORTS];
+	bool port_connected[PMIC_GLINK_MAX_PORTS];
 
 	struct pmic_glink_client *client;
 
@@ -77,6 +78,7 @@ struct pmic_glink_ucsi {
 	spinlock_t state_lock;
 	bool ucsi_registered;
 	bool pd_running;
+	bool pd_restarted;
 
 	u8 read_buf[UCSI_BUF_V2_SIZE];
 };
@@ -201,29 +203,71 @@ static void pmic_glink_ucsi_update_connector(struct ucsi_connector *con)
 	    !ucsi->port_orientation[con->num - 1])
 		return;
 
+	ucsi->port_connected[con->num - 1] = false;
 	con->typec_cap.orientation_aware = true;
+}
+
+static bool pmic_glink_ucsi_new_connection(bool *connected, bool present, u16 change,
+					   struct pmic_glink_orientation *shared)
+{
+	bool attach = present && (!*connected || (change & UCSI_CONSTAT_CONNECT_CHANGE));
+
+	if (!present || (*connected && (change & UCSI_CONSTAT_CONNECT_CHANGE)))
+		pmic_glink_orientation_disconnect(shared);
+	*connected = present;
+	return attach;
 }
 
 static void pmic_glink_ucsi_connector_status(struct ucsi_connector *con)
 {
 	struct pmic_glink_ucsi *ucsi = ucsi_get_drvdata(con->ucsi);
+	unsigned int port = con->num - 1;
+	struct pmic_glink_orientation *shared;
+	enum typec_orientation effective;
+	bool attach;
 	int orientation;
 
+	if (port >= PMIC_GLINK_MAX_PORTS)
+		return;
+
+	shared = pmic_glink_get_orientation(ucsi->client, port);
+	if (!shared)
+		return;
+
+	guard(mutex)(&shared->lock);
+	if (!pmic_glink_orientation_sync(shared, atomic_read(&shared->epoch)))
+		return;
+
+	/* CONNECT_CHANGE also covers a disconnect/reconnect coalesced by the PPM. */
+	attach = pmic_glink_ucsi_new_connection(&ucsi->port_connected[port],
+						UCSI_CONSTAT(con, CONNECTED),
+						UCSI_CONSTAT(con, CHANGE), shared);
+
 	if (!UCSI_CONSTAT(con, CONNECTED)) {
+		pmic_glink_orientation_update(shared, TYPEC_ORIENTATION_NONE, false);
 		typec_set_orientation(con->port, TYPEC_ORIENTATION_NONE);
 		return;
 	}
 
-	if (con->num > PMIC_GLINK_MAX_PORTS ||
-	    !ucsi->port_orientation[con->num - 1])
+	/* The altmode service owns orientation once it has configured DP. */
+	if (!attach)
 		return;
 
-	orientation = gpiod_get_value(ucsi->port_orientation[con->num - 1]);
+	if (!ucsi->port_orientation[port])
+		return;
+
+	orientation = gpiod_get_value_cansleep(ucsi->port_orientation[port]);
 	if (orientation >= 0) {
-		typec_set_orientation(con->port,
-				      orientation ?
-				      TYPEC_ORIENTATION_REVERSE :
-				      TYPEC_ORIENTATION_NORMAL);
+		effective = orientation ? TYPEC_ORIENTATION_REVERSE : TYPEC_ORIENTATION_NORMAL;
+		effective = pmic_glink_orientation_update(shared, effective, false);
+		if (shared->altmode != TYPEC_ORIENTATION_NONE &&
+		    shared->altmode != shared->gpio && !shared->warned) {
+			dev_warn(ucsi->dev,
+				 "port %u: GPIO orientation %u differs from altmode %u; using altmode\n",
+				 port, shared->gpio, shared->altmode);
+			shared->warned = true;
+		}
+		typec_set_orientation(con->port, effective);
 	}
 }
 
@@ -314,18 +358,27 @@ static void pmic_glink_ucsi_register(struct work_struct *work)
 {
 	struct pmic_glink_ucsi *ucsi = container_of(work, struct pmic_glink_ucsi, register_work);
 	unsigned long flags;
-	bool pd_running;
+	bool pd_running, pd_restarted;
+	int ret;
 
 	spin_lock_irqsave(&ucsi->state_lock, flags);
 	pd_running = ucsi->pd_running;
+	pd_restarted = ucsi->pd_restarted;
+	ucsi->pd_restarted = false;
 	spin_unlock_irqrestore(&ucsi->state_lock, flags);
 
-	if (!ucsi->ucsi_registered && pd_running) {
-		ucsi_register(ucsi->ucsi);
-		ucsi->ucsi_registered = true;
-	} else if (ucsi->ucsi_registered && !pd_running) {
+	if (ucsi->ucsi_registered && (pd_restarted || !pd_running)) {
 		ucsi_unregister(ucsi->ucsi);
 		ucsi->ucsi_registered = false;
+	}
+
+	if (!ucsi->ucsi_registered && pd_running) {
+		ret = ucsi_register(ucsi->ucsi);
+		if (ret) {
+			dev_err(ucsi->dev, "UCSI registration failed: %d\n", ret);
+			return;
+		}
+		ucsi->ucsi_registered = true;
 	}
 }
 
@@ -354,6 +407,8 @@ static void pmic_glink_ucsi_pdr_notify(void *priv, int state)
 
 	spin_lock_irqsave(&ucsi->state_lock, flags);
 	ucsi->pd_running = (state == SERVREG_SERVICE_STATE_UP);
+	if (!ucsi->pd_running)
+		ucsi->pd_restarted = true;
 	spin_unlock_irqrestore(&ucsi->state_lock, flags);
 	schedule_work(&ucsi->register_work);
 }
@@ -425,15 +480,24 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
 	if (match)
 		ucsi->ucsi->quirks = *(unsigned long *)match->data;
 
+	/*
+	 * pmic_glink_altmode sets the mux of the same connectors from the
+	 * altmode notifications of the firmware, which carry the DisplayPort
+	 * pin assignment. The PPM does not report that here, so a USB state
+	 * set by UCSI would take the SBU and SuperSpeed lanes away from an
+	 * active DisplayPort link.
+	 */
+	ucsi->ucsi->quirks |= UCSI_EXTERNAL_MUX_MODE;
+
 	ucsi_set_drvdata(ucsi->ucsi, ucsi);
 
-	device_for_each_child_node_scoped(dev, fwnode) {
+	device_for_each_named_child_node_scoped(dev, fwnode, "connector") {
 		struct gpio_desc *desc;
 		u32 port;
 
 		ret = fwnode_property_read_u32(fwnode, "reg", &port);
 		if (ret < 0) {
-			dev_err(dev, "missing reg property of %pOFn\n", fwnode);
+			dev_err(dev, "missing reg property of %pfwP\n", fwnode);
 			return ret;
 		}
 
@@ -454,6 +518,11 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
 
 		ucsi->port_orientation[port] = desc;
 	}
+
+	/* pmic_glink reports the notifications as wakeup events */
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
 
 	ucsi->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_USBC,
 						    pmic_glink_ucsi_callback,
@@ -499,3 +568,7 @@ module_auxiliary_driver(pmic_glink_ucsi_driver);
 
 MODULE_DESCRIPTION("Qualcomm PMIC GLINK UCSI driver");
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_UCSI_PMIC_GLINK_KUNIT_TEST)
+#include "ucsi_glink_test.c"
+#endif
