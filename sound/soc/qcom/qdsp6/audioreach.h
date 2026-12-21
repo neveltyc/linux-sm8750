@@ -22,6 +22,8 @@ struct q6apm_graph;
 #define MODULE_ID_PLACEHOLDER_DECODER	0x07001009
 #define MODULE_ID_I2S_SINK		0x0700100A
 #define MODULE_ID_I2S_SOURCE		0x0700100B
+#define MODULE_ID_TDM_SINK		0x0700100E
+#define MODULE_ID_TDM_SOURCE		0x0700100F
 #define MODULE_ID_SAL			0x07001010
 #define MODULE_ID_MFC			0x07001015
 #define MODULE_ID_DATA_LOGGING		0x0700101A
@@ -546,7 +548,54 @@ struct param_id_i2s_intf_cfg {
 #define PORT_ID_I2S_OUPUT		1
 #define I2S_STACK_SIZE			2048
 
+#define PARAM_ID_TDM_INTF_CFG		0x0800101B
+
+/*
+ * struct param_id_tdm_intf_cfg - LPAIF TDM interface configuration
+ * @lpaif_type: LPAIF block (LPAIF, LPAIF_RXTX, LPAIF_WSA, LPAIF_VA, LPAIF_AXI)
+ * @intf_idx: TDM interface (primary, secondary, ...)
+ * @sync_src: frame sync source (external or internal)
+ * @ctrl_data_out_enable: share the data-out line with other masters
+ * @slot_mask: active slots
+ * @nslots_per_frame: number of slots per frame
+ * @slot_width: slot width in bits (16, 24 or 32)
+ * @sync_mode: short (bit or slot) or long frame sync
+ * @ctrl_invert_sync_pulse: invert the frame sync
+ * @ctrl_sync_data_delay: data delay after frame sync in bit clocks
+ * @reserved: must be zero
+ */
+struct param_id_tdm_intf_cfg {
+	uint32_t lpaif_type;
+	uint32_t intf_idx;
+	uint16_t sync_src;
+	uint16_t ctrl_data_out_enable;
+	uint32_t slot_mask;
+	uint16_t nslots_per_frame;
+	uint16_t slot_width;
+	uint16_t sync_mode;
+	uint16_t ctrl_invert_sync_pulse;
+	uint16_t ctrl_sync_data_delay;
+	uint16_t reserved;
+} __packed;
+
 #define PARAM_ID_AUDIO_IF_INTF_CFG	0x08001B11
+
+#define PARAM_ID_TDM_LANE_CFG		0x0800106A
+#define PARAM_ID_HW_INTF_CLK_CFG		0x0800113C
+
+/* Legacy SPF TDM ABI: no version word precedes the interface fields. */
+
+struct param_id_tdm_lane_cfg {
+	u16 lane_mask;
+	u16 reserved;
+} __packed;
+
+struct param_id_hw_intf_clk_cfg {
+	u32 clock_id;
+	u32 clock_freq;
+	u32 clock_attri;
+	u32 clock_root;
+} __packed;
 
 /*
  * struct param_id_audio_if_intf_cfg - Audio interface configuration
@@ -1009,7 +1058,7 @@ static inline u16 audioreach_gpr_dest_domain(gpr_device_t *gdev)
 
 void *audioreach_alloc_apm_cmd_pkt(int pkt_size, uint32_t opcode,
 				   uint32_t token);
-void audioreach_set_default_channel_mapping(u8 *ch_map, int num_channels);
+int audioreach_set_default_channel_mapping(u8 *ch_map, int num_channels);
 void *audioreach_alloc_cmd_pkt(int payload_size, uint32_t opcode,
 			       uint32_t token, uint32_t src_port,
 			       uint32_t dest_port);
