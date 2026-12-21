@@ -16,9 +16,10 @@
 #include <linux/vmalloc.h>
 #include <linux/iosys-map.h>
 
-static int list_limit = 1024;
+static int list_limit = CONFIG_UDMABUF_LIST_LIMIT;
 module_param(list_limit, int, 0644);
-MODULE_PARM_DESC(list_limit, "udmabuf_create_list->count limit. Default is 1024.");
+MODULE_PARM_DESC(list_limit, "udmabuf_create_list->count limit. Default is "
+		__stringify(CONFIG_UDMABUF_LIST_LIMIT) ".");
 
 static int size_limit_mb = INT_MAX;
 module_param(size_limit_mb, int, 0644);
@@ -256,6 +257,7 @@ static int end_cpu_udmabuf(struct dma_buf *buf,
 }
 
 static const struct dma_buf_ops udmabuf_ops = {
+	.cacheable_sysram  = true,
 	.map_dma_buf	   = map_udmabuf,
 	.unmap_dma_buf	   = unmap_udmabuf,
 	.release	   = release_udmabuf,
