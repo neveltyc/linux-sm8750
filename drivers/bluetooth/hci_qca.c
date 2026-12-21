@@ -46,6 +46,9 @@
 #define HCI_IBS_WAKE_ACK	0xFC
 #define HCI_MAX_IBS_SIZE	10
 
+#define QCA_PERI_EVT		0x34
+#define QCA_PERI_BAUD_OPCODE	0xfff1
+
 #define IBS_WAKE_RETRANS_TIMEOUT_MS	100
 #define IBS_BTSOC_TX_IDLE_TIMEOUT	msecs_to_jiffies(200)
 #define IBS_HOST_TX_IDLE_TIMEOUT_MS	2000
@@ -73,6 +76,7 @@
 enum qca_flags {
 	QCA_IBS_DISABLED,
 	QCA_DROP_VENDOR_EVENT,
+	QCA_RX_RESET,
 	QCA_SUSPENDING,
 	QCA_MEMDUMP_COLLECTION,
 	QCA_HW_ERROR_EVENT,
@@ -1273,6 +1277,24 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 	.lsize = 0, \
 	.maxlen = HCI_MAX_IBS_SIZE
 
+/*
+ * The PERI event has a subsystem byte before the HCI event header.
+ * On WCN7860 the baud reply was observed as
+ * 34 00 ff 07 f0 01 01 f1 ff 01 02. Match the vendor event and echoed
+ * opcode without interpreting the firmware-specific result bytes.
+ */
+static int qca_recv_peri_event(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	if (skb->len < 8 || skb->data[0] || skb->data[1] != HCI_EV_VENDOR ||
+	    get_unaligned_le16(skb->data + 6) != QCA_PERI_BAUD_OPCODE) {
+		hdev->stat.err_rx++;
+		bt_dev_err_ratelimited(hdev, "Unexpected PERI event");
+	}
+
+	kfree_skb(skb);
+	return 0;
+}
+
 static const struct h4_recv_pkt qca_recv_pkts[] = {
 	{ H4_RECV_ACL,             .recv = qca_recv_acl_data },
 	{ H4_RECV_SCO,             .recv = hci_recv_frame    },
@@ -1281,17 +1303,34 @@ static const struct h4_recv_pkt qca_recv_pkts[] = {
 	{ QCA_IBS_WAKE_IND_EVENT,  .recv = qca_ibs_wake_ind  },
 	{ QCA_IBS_WAKE_ACK_EVENT,  .recv = qca_ibs_wake_ack  },
 	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind },
+	/* Keep last: only the WCN7860 path enables this packet type. */
+	{ .type = QCA_PERI_EVT, .hlen = HCI_EVENT_HDR_SIZE + 1,
+	  .loff = 2, .lsize = 1, .maxlen = HCI_EVENT_HDR_SIZE + 1 + U8_MAX,
+	  .recv = qca_recv_peri_event },
 };
 
 static int qca_recv(struct hci_uart *hu, const void *data, int count)
 {
 	struct qca_data *qca = hu->priv;
+	int nr_pkts = ARRAY_SIZE(qca_recv_pkts) - 1;
 
 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
 		return -EUNATCH;
 
+	if (qca_soc_type(hu) == QCA_WCN7860) {
+		nr_pkts++;
+
+		/* Only the serialized RX path may discard an in-flight skb.
+		 * A new UART stream cannot complete a frame from the old one.
+		 */
+		if (test_and_clear_bit(QCA_RX_RESET, &qca->flags)) {
+			kfree_skb(qca->rx_skb);
+			qca->rx_skb = NULL;
+		}
+	}
+
 	qca->rx_skb = h4_recv_buf(hu, qca->rx_skb, data, count,
-				  qca_recv_pkts, ARRAY_SIZE(qca_recv_pkts));
+				  qca_recv_pkts, nr_pkts);
 	if (IS_ERR(qca->rx_skb)) {
 		int err = PTR_ERR(qca->rx_skb);
 		bt_dev_err(hu->hdev, "Frame reassembly failed (%d)", err);
@@ -1390,6 +1429,7 @@ static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7860:
 		usleep_range(1000, 10000);
 		break;
 
@@ -1406,6 +1446,38 @@ static inline void host_set_baudrate(struct hci_uart *hu, unsigned int speed)
 		serdev_device_set_baudrate(hu->serdev, speed);
 	else
 		hci_uart_set_baudrate(hu, speed);
+}
+
+static int peri_set_baudrate(struct hci_uart *hu, unsigned int baudrate)
+{
+	struct qca_data *qca = hu->priv;
+	struct sk_buff *skb;
+	u8 cmd[] = { 0x31, 0x00, 0, 0, 0x02, 0x02, 0x00 };
+
+	put_unaligned_le16(QCA_PERI_BAUD_OPCODE, cmd + 2);
+
+	cmd[6] = qca_get_baudrate_value(baudrate);
+
+	if(!hu->serdev) {
+		return -ENODEV;
+	}
+
+	if (send_hci_ibs_cmd(HCI_IBS_WAKE_IND, hu) < 0)
+		return -1;
+
+	msleep(10);
+
+	skb = bt_skb_alloc(sizeof(cmd), GFP_KERNEL);
+	if (!skb) {
+		return -ENOMEM;
+	}
+
+	skb_put_data(skb, cmd, sizeof(cmd));
+	skb_queue_tail(&qca->txq, skb);
+
+	msleep(100);
+
+	return 0;
 }
 
 static int qca_send_power_pulse(struct hci_uart *hu, bool on)
@@ -1478,6 +1550,7 @@ static int qca_check_speeds(struct hci_uart *hu)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7860:
 		if (!qca_get_speed(hu, QCA_INIT_SPEED) &&
 		    !qca_get_speed(hu, QCA_OPER_SPEED))
 			return -EINVAL;
@@ -1522,6 +1595,7 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 		case QCA_QCA2066:
 		case QCA_WCN6855:
 		case QCA_WCN7850:
+		case QCA_WCN7860:
 			hci_uart_set_flow_control(hu, true);
 			break;
 
@@ -1558,6 +1632,7 @@ error:
 		case QCA_QCA2066:
 		case QCA_WCN6855:
 		case QCA_WCN7850:
+		case QCA_WCN7860:
 			hci_uart_set_flow_control(hu, false);
 			break;
 
@@ -1757,12 +1832,17 @@ static bool qca_wakeup(struct hci_dev *hdev)
 
 static void qca_port_close(struct hci_uart *hu)
 {
+	struct qca_data *qca = hu->priv;
+
 	/* HCI_UART_PROTO_READY tracks whether the port is open, so a port
 	 * left closed by a failed qca_port_open() is not closed again by
 	 * hci_uart_close() or hci_uart_unregister_device().
 	 */
-	if (test_and_clear_bit(HCI_UART_PROTO_READY, &hu->flags))
+	if (test_and_clear_bit(HCI_UART_PROTO_READY, &hu->flags)) {
 		serdev_device_close(hu->serdev);
+		if (qca_soc_type(hu) == QCA_WCN7860)
+			set_bit(QCA_RX_RESET, &qca->flags);
+	}
 }
 
 static int qca_port_open(struct hci_uart *hu)
@@ -1896,6 +1976,7 @@ static int qca_power_on(struct hci_dev *hdev)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7860:
 		ret = qca_regulator_init(hu);
 		break;
 
@@ -1995,6 +2076,10 @@ static int qca_setup(struct hci_uart *hu)
 		soc_name = "wcn7850";
 		break;
 
+	case QCA_WCN7860:
+		soc_name = "wcn7860";
+		break;
+
 	default:
 		soc_name = "ROME/QCA6390";
 	}
@@ -2019,6 +2104,7 @@ retry:
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7860:
 		if (qcadev && qcadev->bdaddr_property_broken)
 			hci_set_quirk(hdev, HCI_QUIRK_BDADDR_PROPERTY_BROKEN);
 
@@ -2031,6 +2117,12 @@ retry:
 
 	default:
 		qca_set_speed(hu, QCA_INIT_SPEED);
+	}
+
+	if (soc_type == QCA_WCN7860) {
+		ret = peri_set_baudrate(hu, qca_get_speed(hu, QCA_OPER_SPEED));
+		if (ret)
+			goto out;
 	}
 
 	/* Setup user speed if needed */
@@ -2053,6 +2145,7 @@ retry:
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7860:
 		break;
 
 	default:
@@ -2253,6 +2346,21 @@ static const struct qca_device_data qca_soc_data_wcn7850 __maybe_unused = {
 			QCA_CAP_HFP_HW_OFFLOAD,
 };
 
+static const struct qca_device_data qca_soc_data_wcn7860 __maybe_unused = {
+	.soc_type = QCA_WCN7860,
+	.vregs = (struct qca_vreg []) {
+		{ "vddio", 5000 },
+		{ "vddaon", 26000 },
+		{ "vdddig", 126000 },
+		{ "vddrfa0p8", 102000 },
+		{ "vddrfa1p2", 257000 },
+		{ "vddrfa1p9", 302000 },
+	},
+	.num_vregs = 6,
+	.capabilities = QCA_CAP_WIDEBAND_SPEECH | QCA_CAP_VALID_LE_STATES |
+			QCA_CAP_HFP_HW_OFFLOAD,
+};
+
 static void qca_power_off(struct hci_uart *hu)
 {
 	struct qca_serdev *qcadev;
@@ -2268,7 +2376,21 @@ static void qca_power_off(struct hci_uart *hu)
 	 */
 	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
 	set_bit(QCA_IBS_DISABLED, &qca->flags);
+	spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
+
+	/* The controller loses the IBS state with its power and comes back
+	 * with both sides asleep, as qca_open() assumes. Stop the IBS work and
+	 * timers, drop what they queued and start over from there.
+	 */
+	cancel_work_sync(&qca->ws_awake_device);
+	cancel_work_sync(&qca->ws_awake_rx);
+	timer_delete_sync(&qca->wake_retrans_timer);
+	timer_delete_sync(&qca->tx_idle_timer);
+
+	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
 	qca_flush(hu);
+	qca->tx_ibs_state = HCI_IBS_TX_ASLEEP;
+	qca->rx_ibs_state = HCI_IBS_RX_ASLEEP;
 	spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
 
 	/* Non-serdev device usually is powered by external power
@@ -2471,6 +2593,7 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7860:
 		qcadev->bt_power = devm_kzalloc_obj(&serdev->dev,
 						    struct qca_power);
 		if (!qcadev->bt_power)
@@ -2490,6 +2613,7 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7860:
 		if (!device_property_present(&serdev->dev, "enable-gpios")) {
 			/*
 			 * Backward compatibility with old DT sources. If the
@@ -2506,6 +2630,9 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 			 * through the power sequence. In such cases, fall through
 			 * to follow the legacy flow.
 			 */
+			if (PTR_ERR_OR_ZERO(qcadev->bt_power->pwrseq) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+
 			if (IS_ERR(qcadev->bt_power->pwrseq))
 				qcadev->bt_power->pwrseq = NULL;
 			else
@@ -2542,7 +2669,8 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 		    (data->soc_type == QCA_WCN6750 ||
 		     data->soc_type == QCA_QCA2066 ||
 		     data->soc_type == QCA_WCN6855 ||
-		     data->soc_type == QCA_WCN7850)) {
+		     data->soc_type == QCA_WCN7850 ||
+		     data->soc_type == QCA_WCN7860)) {
 			dev_err(&serdev->dev, "failed to acquire SW_CTRL gpio\n");
 			return PTR_ERR(qcadev->sw_ctrl);
 		}
@@ -2628,6 +2756,7 @@ static void qca_serdev_remove(struct serdev_device *serdev)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7860:
 		if (power->vregs_on)
 			qca_power_off(&qcadev->serdev_hu);
 		break;
@@ -2830,6 +2959,7 @@ static const struct of_device_id qca_bluetooth_of_match[] = {
 	{ .compatible = "qcom,wcn6750-bt", .data = &qca_soc_data_wcn6750},
 	{ .compatible = "qcom,wcn6855-bt", .data = &qca_soc_data_wcn6855},
 	{ .compatible = "qcom,wcn7850-bt", .data = &qca_soc_data_wcn7850},
+	{ .compatible = "qcom,wcn7860-bt", .data = &qca_soc_data_wcn7860},
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, qca_bluetooth_of_match);
