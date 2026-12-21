@@ -5447,11 +5447,10 @@ static int camss_init_subdevices(struct camss *camss)
 							    res->csiphy_res[i].csiphy.id);
 		}
 
-		if (ret < 0) {
-			dev_err(camss->dev, "csiphy %d init fail\n",
-				res->csiphy_res[i].csiphy.id);
-			return ret;
-		}
+		if (ret < 0)
+			return dev_err_probe(camss->dev, ret,
+					     "failed to initialize CSIPHY %u\n",
+					     res->csiphy_res[i].csiphy.id);
 	}
 
 	if (camss->tpg) {
