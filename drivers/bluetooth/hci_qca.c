@@ -46,6 +46,9 @@
 #define HCI_IBS_WAKE_ACK	0xFC
 #define HCI_MAX_IBS_SIZE	10
 
+#define QCA_PERI_EVT		0x34
+#define QCA_PERI_BAUD_OPCODE	0xfff1
+
 #define IBS_WAKE_RETRANS_TIMEOUT_MS	100
 #define IBS_BTSOC_TX_IDLE_TIMEOUT	msecs_to_jiffies(200)
 #define IBS_HOST_TX_IDLE_TIMEOUT_MS	2000
@@ -73,7 +76,7 @@
 enum qca_flags {
 	QCA_IBS_DISABLED,
 	QCA_DROP_VENDOR_EVENT,
-	QCA_PERI_BAUD_PENDING,
+	QCA_RX_RESET,
 	QCA_SUSPENDING,
 	QCA_MEMDUMP_COLLECTION,
 	QCA_HW_ERROR_EVENT,
@@ -1269,23 +1272,17 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 	.maxlen = HCI_MAX_IBS_SIZE
 
 /*
- * WCN7860 shares the UART with PERI-HCI. Its 0x31 command for opcode
- * 0xfff1 is followed by a 0x34 event, including a subsystem byte before
- * the HCI event header. Let H4 handle fragmentation and coalescing.
+ * The PERI event has a subsystem byte before the HCI event header.
+ * On WCN7860 the baud reply was observed as
+ * 34 00 ff 07 f0 01 01 f1 ff 01 02. Match the vendor event and echoed
+ * opcode without interpreting the firmware-specific result bytes.
  */
-static int qca_recv_peri_baud(struct hci_dev *hdev, struct sk_buff *skb)
+static int qca_recv_peri_event(struct hci_dev *hdev, struct sk_buff *skb)
 {
-	static const u8 response[] = {
-		0x00, 0xff, 0x07, 0xf0, 0x01, 0x01, 0xf1, 0xff, 0x01, 0x02
-	};
-	struct hci_uart *hu = hci_get_drvdata(hdev);
-	struct qca_data *qca = hu->priv;
-
-	if (skb->len != sizeof(response) ||
-	    memcmp(skb->data, response, sizeof(response)) ||
-	    !test_and_clear_bit(QCA_PERI_BAUD_PENDING, &qca->flags)) {
+	if (skb->len < 8 || skb->data[0] || skb->data[1] != HCI_EV_VENDOR ||
+	    get_unaligned_le16(skb->data + 6) != QCA_PERI_BAUD_OPCODE) {
 		hdev->stat.err_rx++;
-		bt_dev_err(hdev, "Unexpected PERI baud event");
+		bt_dev_err_ratelimited(hdev, "Unexpected PERI event");
 	}
 
 	kfree_skb(skb);
@@ -1300,9 +1297,10 @@ static const struct h4_recv_pkt qca_recv_pkts[] = {
 	{ QCA_IBS_WAKE_IND_EVENT,  .recv = qca_ibs_wake_ind  },
 	{ QCA_IBS_WAKE_ACK_EVENT,  .recv = qca_ibs_wake_ack  },
 	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind },
-	/* Keep last: only peri_set_baudrate() enables this packet type. */
-	{ .type = 0x34, .hlen = 3, .loff = 2, .lsize = 1,
-	  .maxlen = 3 + U8_MAX, .recv = qca_recv_peri_baud },
+	/* Keep last: only the WCN7860 path enables this packet type. */
+	{ .type = QCA_PERI_EVT, .hlen = HCI_EVENT_HDR_SIZE + 1,
+	  .loff = 2, .lsize = 1, .maxlen = HCI_EVENT_HDR_SIZE + 1 + U8_MAX,
+	  .recv = qca_recv_peri_event },
 };
 
 static int qca_recv(struct hci_uart *hu, const void *data, int count)
@@ -1313,8 +1311,17 @@ static int qca_recv(struct hci_uart *hu, const void *data, int count)
 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
 		return -EUNATCH;
 
-	if (test_bit(QCA_PERI_BAUD_PENDING, &qca->flags))
+	if (qca_soc_type(hu) == QCA_WCN7860) {
 		nr_pkts++;
+
+		/* Only the serialized RX path may discard an in-flight skb.
+		 * A new UART stream cannot complete a frame from the old one.
+		 */
+		if (test_and_clear_bit(QCA_RX_RESET, &qca->flags)) {
+			kfree_skb(qca->rx_skb);
+			qca->rx_skb = NULL;
+		}
+	}
 
 	qca->rx_skb = h4_recv_buf(hu, qca->rx_skb, data, count,
 				  qca_recv_pkts, nr_pkts);
@@ -1438,7 +1445,9 @@ static int peri_set_baudrate(struct hci_uart *hu, unsigned int baudrate)
 {
 	struct qca_data *qca = hu->priv;
 	struct sk_buff *skb;
-	u8 cmd[] = { 0x31, 0x00, 0xF1, 0xFF, 0x02, 0x02, 0x00};
+	u8 cmd[] = { 0x31, 0x00, 0, 0, 0x02, 0x02, 0x00 };
+
+	put_unaligned_le16(QCA_PERI_BAUD_OPCODE, cmd + 2);
 
 	cmd[6] = qca_get_baudrate_value(baudrate);
 
@@ -1457,7 +1466,6 @@ static int peri_set_baudrate(struct hci_uart *hu, unsigned int baudrate)
 	}
 
 	skb_put_data(skb, cmd, sizeof(cmd));
-	set_bit(QCA_PERI_BAUD_PENDING, &qca->flags);
 	skb_queue_tail(&qca->txq, skb);
 
 	msleep(100);
@@ -1812,6 +1820,15 @@ static bool qca_wakeup(struct hci_dev *hdev)
 	return wakeup;
 }
 
+static void qca_close_port(struct hci_uart *hu)
+{
+	struct qca_data *qca = hu->priv;
+
+	serdev_device_close(hu->serdev);
+	if (qca_soc_type(hu) == QCA_WCN7860)
+		set_bit(QCA_RX_RESET, &qca->flags);
+}
+
 static int qca_port_reopen(struct hci_uart *hu)
 {
 	int ret;
@@ -1821,7 +1838,7 @@ static int qca_port_reopen(struct hci_uart *hu)
 	 * Without this, we will have RTS and CTS synchronization
 	 * issues.
 	 */
-	serdev_device_close(hu->serdev);
+	qca_close_port(hu);
 	ret = serdev_device_open(hu->serdev);
 	if (ret) {
 		bt_dev_err(hu->hdev, "failed to open port");
@@ -1846,7 +1863,7 @@ static int qca_regulator_init(struct hci_uart *hu)
 	qcadev = serdev_device_get_drvdata(hu->serdev);
 
 	if (!qcadev->bt_power->vregs_on) {
-		serdev_device_close(hu->serdev);
+		qca_close_port(hu);
 		ret = qca_regulator_enable(qcadev);
 		if (ret)
 			return ret;
@@ -2134,14 +2151,13 @@ retry:
 	}
 
 out:
-	clear_bit(QCA_PERI_BAUD_PENDING, &qca->flags);
 	if (ret) {
 		qca_power_off(hu);
 
 		if (retries < MAX_INIT_RETRIES) {
 			bt_dev_warn(hdev, "Retry BT power ON:%d", retries);
 			if (hu->serdev) {
-				serdev_device_close(hu->serdev);
+				qca_close_port(hu);
 				ret = serdev_device_open(hu->serdev);
 				if (ret) {
 					bt_dev_err(hdev, "failed to open port");
