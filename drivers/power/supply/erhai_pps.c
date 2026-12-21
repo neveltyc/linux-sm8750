@@ -1432,7 +1432,7 @@ static unsigned int erhai_pps_update(void *data, bool caps_changed)
 			pps_exit(p, "source capabilities changed");
 	}
 	if (p->state != PPS_IDLE && time_before(jiffies, p->next_poll))
-		return jiffies_to_msecs(p->next_poll - jiffies) + 1;
+		return jiffies_delta_to_msecs(p->next_poll - jiffies) + 1;
 	if (pps_cp_is_engaged() &&
 	    time_after(jiffies, p->cp_fed_at + msecs_to_jiffies(SC8547_PPS_WATCHDOG_MS))) {
 

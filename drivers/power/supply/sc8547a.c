@@ -3266,7 +3266,7 @@ static void sc8547_btb_work(struct work_struct *work)
 				 sc8547_btb_allows(b));
 		due = started + msecs_to_jiffies(delay);
 		mod_delayed_work(system_freezable_wq, &b->work,
-				 time_after(due, jiffies) ? due - jiffies : 0);
+				 max_t(long, due - jiffies, 0));
 	}
 	if (changed)
 		erhai_charge_recheck();

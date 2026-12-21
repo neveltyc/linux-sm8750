@@ -1582,7 +1582,7 @@ static unsigned int qcom_battmgr_serial_reset_left(struct qcom_battmgr *b)
 		return 0;
 	if (qcom_battmgr_serial_reset(b)) {
 		end = READ_ONCE(b->serial_offline_at) + msecs_to_jiffies(SERIAL_RESET_MS);
-		return jiffies_to_msecs(end - jiffies) + 1;
+		return jiffies_delta_to_msecs(end - jiffies) + 1;
 	}
 	WRITE_ONCE(b->serial_attached, false);
 	WRITE_ONCE(b->serial_offline_at, 0);
@@ -2158,7 +2158,7 @@ static unsigned int qcom_battmgr_buck_tick(struct qcom_battmgr *b)
 	if (b->buck.phase == ERHAI_BUCK_OFF)
 		erhai_buck_start(&b->buck, jiffies);
 	if (time_before(jiffies, b->buck.next_sample) && !b->buck_error)
-		return jiffies_to_msecs(b->buck.next_sample - jiffies);
+		return jiffies_delta_to_msecs(b->buck.next_sample - jiffies) ?: 1;
 	ret = qcom_battmgr_buck_read(b, &sample);
 	if (ret)
 		goto fail;
@@ -2208,7 +2208,8 @@ static unsigned int qcom_battmgr_buck_tick(struct qcom_battmgr *b)
 		b->serial_backoff = b->ufcs_backoff = false;
 		b->serial_failures = b->ufcs_failures = 0;
 	}
-	return jiffies_to_msecs(b->buck.next_sample - jiffies) ?: 1;
+	/* GLINK transactions can outlast the sampling interval. */
+	return jiffies_delta_to_msecs(b->buck.next_sample - jiffies) ?: 1;
 
 fail:
 	if (b->buck_error != ret)
