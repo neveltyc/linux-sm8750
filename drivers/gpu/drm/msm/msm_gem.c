@@ -54,6 +54,7 @@ static void put_iova_spaces(struct drm_gem_object *obj, struct drm_gpuvm *vm,
 
 static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 {
+	struct msm_drm_private *priv = obj->dev->dev_private;
 	struct msm_context *ctx = file->driver_priv;
 	struct drm_exec exec;
 
@@ -77,11 +78,23 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 		return;
 
 	/*
-	 * TODO we might need to kick this to a queue to avoid blocking
-	 * in CLOSE ioctl
+	 * The VMA's vm_bo holds a reference to the BO and to the VM, and
+	 * nothing but this teardown removes a VMA from a kernel managed VM.
+	 * Returning before put_iova_spaces() therefore keeps the BO, its
+	 * pages and the VM alive until reboot.  Do that only when recovery
+	 * has failed and the GPU may still access the memory.  A signal,
+	 * including the SIGKILL of an exiting client, must not skip the
+	 * teardown, so wait uninterruptibly as upstream does.
+	 *
+	 * Recheck the terminal state once a second; this is not a deadline
+	 * for releasing buffers or for completing externally owned fences.
 	 */
-	dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_BOOKKEEP, false,
-			      MAX_SCHEDULE_TIMEOUT);
+	while (!dma_resv_test_signaled(obj->resv, DMA_RESV_USAGE_BOOKKEEP)) {
+		if (READ_ONCE(priv->gpu->wedged))
+			return;
+		dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_BOOKKEEP,
+				      false, HZ);
+	}
 
 	msm_gem_lock_vm_and_obj(&exec, obj, ctx->vm);
 	put_iova_spaces(obj, ctx->vm, true, "close");
@@ -477,9 +490,11 @@ static struct drm_gpuva *get_vma_locked(struct drm_gem_object *obj,
 	return vma;
 }
 
-int msm_gem_prot(struct drm_gem_object *obj)
+int msm_gem_prot(struct drm_gem_object *obj, struct drm_gpuvm *vm)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+	struct msm_drm_private *priv = obj->dev->dev_private;
+	struct msm_mmu *mmu = to_msm_vm(vm)->mmu;
 	int prot = IOMMU_READ;
 
 	if (!(msm_obj->flags & MSM_BO_GPU_READONLY))
@@ -491,13 +506,19 @@ int msm_gem_prot(struct drm_gem_object *obj)
 	if (msm_obj->flags & MSM_BO_CACHED_COHERENT)
 		prot |= IOMMU_CACHE;
 
+	/* Only the Adreno process page table has this coherency capability. */
+	if (obj->import_attach && priv->has_cached_coherent && mmu &&
+	    mmu->type == MSM_MMU_IOMMU_PAGETABLE &&
+	    obj->import_attach->dmabuf->ops->cacheable_sysram)
+		prot |= IOMMU_CACHE;
+
 	return prot;
 }
 
 int msm_gem_pin_vma_locked(struct drm_gem_object *obj, struct drm_gpuva *vma)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
-	int prot = msm_gem_prot(obj);
+	int prot = msm_gem_prot(obj, vma->vm);
 	int ret;
 
 	msm_gem_assert_locked(obj);
