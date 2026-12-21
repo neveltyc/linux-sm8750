@@ -33,6 +33,8 @@
 #include "dpu_formats.h"
 #include "dpu_hw_vbif.h"
 #include "dpu_kms.h"
+#include "dpu_hw_dspp.h"
+#include "dpu_lutdma.h"
 #include "dpu_plane.h"
 #include "dpu_vbif.h"
 #include "dpu_writeback.h"
@@ -888,6 +890,8 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 
 static void _dpu_kms_hw_destroy(struct dpu_kms *dpu_kms)
 {
+	dpu_lutdma_destroy(dpu_kms->lutdma);
+	dpu_kms->lutdma = NULL;
 	dpu_kms->hw_intr = NULL;
 
 	/* safe to call these more than once during shutdown */
@@ -1066,6 +1070,11 @@ static void dpu_kms_mdp_snapshot(struct msm_disp_state *disp_state, struct msm_k
 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
 }
 
+static void dpu_kms_quiesce(struct msm_kms *kms)
+{
+	dpu_lutdma_quiesce(to_dpu_kms(kms)->lutdma);
+}
+
 static const struct msm_kms_funcs kms_funcs = {
 	.hw_init         = dpu_kms_hw_init,
 	.irq_preinstall  = dpu_core_irq_preinstall,
@@ -1080,6 +1089,7 @@ static const struct msm_kms_funcs kms_funcs = {
 	.complete_commit = dpu_kms_complete_commit,
 	.enable_vblank   = dpu_kms_enable_vblank,
 	.disable_vblank  = dpu_kms_disable_vblank,
+	.quiesce         = dpu_kms_quiesce,
 	.destroy         = dpu_kms_destroy,
 	.snapshot        = dpu_kms_mdp_snapshot,
 #ifdef CONFIG_DEBUG_FS
@@ -1131,6 +1141,20 @@ unsigned long dpu_kms_get_clk_rate(struct dpu_kms *dpu_kms, char *clock_name)
 		return 0;
 
 	return clk_get_rate(clk);
+}
+
+static unsigned long dpu_kms_get_max_opp_rate(struct device *dev)
+{
+	unsigned long rate = ULONG_MAX;
+	struct dev_pm_opp *opp;
+
+	opp = dev_pm_opp_find_freq_floor(dev, &rate);
+	if (IS_ERR(opp))
+		return 0;
+
+	dev_pm_opp_put(opp);
+
+	return rate;
 }
 
 #define	DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE	412500000
@@ -1226,14 +1250,58 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 
 	dpu_kms->hw_vbif = hw;
 
-	/* TODO: use the same max_freq as in dpu_kms_hw_init */
-	max_core_clk_rate = dpu_kms_get_clk_rate(dpu_kms, "core");
-	if (!max_core_clk_rate) {
-		DPU_DEBUG("max core clk rate not determined, using default\n");
-		max_core_clk_rate = DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE;
+	/* Only initialize when a GC2 catalog entry requests this backend.
+	 * No resource or no acknowledged reset means no GC2 op/property.
+	 */
+	for (int i = 0; i < dpu_kms->catalog->dspp_count; i++) {
+		const struct dpu_dspp_cfg *dspp = &dpu_kms->catalog->dspp[i];
+
+		if (!dspp->sblk->gc.base || dspp->sblk->gc.version != 0x20000)
+			continue;
+		dpu_kms->lutdma = dpu_lutdma_init(dpu_kms);
+		if (IS_ERR(dpu_kms->lutdma)) {
+			drm_warn(dev, "GC2 REGDMA initialization failed: %ld\n",
+				 PTR_ERR(dpu_kms->lutdma));
+			dpu_kms->lutdma = NULL;
+		}
+		break;
+	}
+	if (dpu_lutdma_ready(dpu_kms->lutdma)) {
+		for (int i = 0; i < ARRAY_SIZE(dpu_kms->rm.dspp_blks); i++) {
+			if (dpu_kms->rm.dspp_blks[i])
+				dpu_hw_dspp_bind_regdma(to_dpu_hw_dspp(dpu_kms->rm.dspp_blks[i]),
+							dpu_kms->lutdma);
+		}
 	}
 
-	rc = dpu_core_perf_init(&dpu_kms->perf, dpu_kms->catalog->perf, max_core_clk_rate);
+
+	/*
+	 * The ceiling must reflect the clock hardware's capability, not the
+	 * rate the bootloader happened to leave behind: a low splash-screen
+	 * rate would otherwise reject modes the pipeline can sustain.
+	 */
+	max_core_clk_rate = 0;
+	{
+		struct clk *core_clk = msm_clk_bulk_get_clock(dpu_kms->clocks,
+							      dpu_kms->num_clocks,
+							      "core");
+		if (core_clk) {
+			long rate = clk_round_rate(core_clk, ULONG_MAX);
+
+			if (rate > 0)
+				max_core_clk_rate = rate;
+		}
+	}
+	if (!max_core_clk_rate) {
+		max_core_clk_rate = dpu_kms_get_clk_rate(dpu_kms, "core");
+		if (!max_core_clk_rate) {
+			DPU_DEBUG("max core clk rate not determined, using default\n");
+			max_core_clk_rate = DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE;
+		}
+	}
+
+	rc = dpu_core_perf_init(&dpu_kms->perf, dpu_kms->catalog->perf, max_core_clk_rate,
+				dpu_kms_get_max_opp_rate(&dpu_kms->pdev->dev));
 	if (rc) {
 		DPU_ERROR("failed to init perf %d\n", rc);
 		goto err_pm_put;
@@ -1438,12 +1506,59 @@ static int __maybe_unused dpu_runtime_suspend(struct device *dev)
 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
 
+	if (!dpu_lutdma_idle(dpu_kms->lutdma))
+		return -EBUSY;
+
+	/*
+	 * The MDSS power domain may collapse as soon as the clocks are gone;
+	 * halt the VBIF AXI ports first where the hardware asks for it.
+	 */
+	dpu_vbif_axi_halt_request(dpu_kms);
+
 	clk_bulk_disable_unprepare(dpu_kms->num_clocks, dpu_kms->clocks);
 
 	for (i = 0; i < dpu_kms->num_paths; i++)
 		icc_set_bw(dpu_kms->path[i], 0, 0);
 
 	return 0;
+}
+
+/*
+ * Disabling the last CRTC drops the core clock's performance vote through
+ * dev_pm_opp_set_rate(dev, 0), and the power domain restores exactly that
+ * on runtime resume. The clock keeps its rate though, and runs at it as
+ * soon as it is enabled below, well before the first CRTC update votes
+ * again. Put the vote for that rate back before the clock is enabled.
+ */
+static int dpu_kms_restore_core_clk_vote(struct dpu_kms *dpu_kms)
+{
+	struct clk *core_clk;
+	unsigned long rate;
+	int ret;
+
+	/*
+	 * The resume in dpu_kms_hw_init() comes before the perf limits are
+	 * known, but after dpu_kms_init() voted for the highest OPP.
+	 */
+	if (!dpu_kms->perf.max_opp_clk_rate)
+		return 0;
+
+	core_clk = msm_clk_bulk_get_clock(dpu_kms->clocks, dpu_kms->num_clocks,
+					  "core");
+	if (!core_clk)
+		return 0;
+
+	rate = clk_get_rate(core_clk);
+	if (!rate)
+		return 0;
+
+	rate = min_t(unsigned long, rate, dpu_kms->perf.max_opp_clk_rate);
+	ret = dev_pm_opp_set_rate(&dpu_kms->pdev->dev, rate);
+	if (ret)
+		DPU_ERROR("failed to vote for core clock rate %lu: %d\n",
+			  rate, ret);
+
+	return ret;
 }
 
 static int __maybe_unused dpu_runtime_resume(struct device *dev)
@@ -1457,12 +1572,17 @@ static int __maybe_unused dpu_runtime_resume(struct device *dev)
 
 	ddev = dpu_kms->dev;
 
+	rc = dpu_kms_restore_core_clk_vote(dpu_kms);
+	if (rc)
+		return rc;
+
 	rc = clk_bulk_prepare_enable(dpu_kms->num_clocks, dpu_kms->clocks);
 	if (rc) {
 		DPU_ERROR("clock enable failed rc:%d\n", rc);
 		return rc;
 	}
 
+	dpu_vbif_axi_halt_release(dpu_kms);
 	dpu_vbif_init_memtypes(dpu_kms);
 
 	drm_for_each_encoder(encoder, ddev)

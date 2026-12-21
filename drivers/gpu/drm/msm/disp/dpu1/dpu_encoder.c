@@ -9,9 +9,11 @@
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 #include <linux/debugfs.h>
+#include <linux/iopoll.h>
 #include <linux/kthread.h>
 #include <linux/seq_file.h>
 
+#include <drm/display/drm_dsc_helper.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_file.h>
@@ -1380,6 +1382,45 @@ out:
 	mutex_unlock(&dpu_enc->enc_lock);
 }
 
+static void dpu_encoder_handoff_video_slave(struct dpu_encoder_phys *master,
+					    struct dpu_encoder_phys *slave)
+{
+	struct dpu_hw_ctl *ctl = master->hw_ctl;
+	struct dpu_hw_intf_status master_status = { 0 }, slave_status = { 0 };
+	u32 flush;
+	int ret;
+
+	/* Never reset a datapath that is still scanning the stopping frame. */
+	master->hw_intf->ops.get_status(master->hw_intf, &master_status);
+	slave->hw_intf->ops.get_status(slave->hw_intf, &slave_status);
+	if (master_status.is_en || slave_status.is_en)
+		return;
+
+	/*
+	 * The shared master gates the slave's timing engine. Removing the
+	 * master releases the slave's still-enabled local timing request.
+	 * Submit that handoff while all pixel resources remain bound, then
+	 * let the normal slave stop and status wait drain its final frame.
+	 * Reset first so the stopped CTL can consume the route submission.
+	 */
+	ret = ctl->ops.reset(ctl);
+	if (ret) {
+		DPU_ERROR("shared video CTL reset failed: %d\n", ret);
+		return;
+	}
+
+	ctl->ops.remove_intf(ctl, master->hw_intf->idx);
+	ctl->ops.update_pending_flush_intf(ctl, master->hw_intf->idx);
+	ctl->ops.update_pending_flush_intf(ctl, slave->hw_intf->idx);
+	ctl->ops.trigger_flush(ctl);
+	ctl->ops.trigger_start(ctl);
+	ctl->ops.clear_pending_flush(ctl);
+	ret = read_poll_timeout(ctl->ops.get_flush_register, flush, !flush,
+			       10, 40000, false, ctl);
+	if (ret)
+		DPU_ERROR("shared video CTL handoff did not flush: %x\n", flush);
+}
+
 static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 					struct drm_atomic_commit *state)
 {
@@ -1411,12 +1452,50 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 
 	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_PRE_STOP);
 
-	if (dpu_enc->cur_slave && dpu_enc->cur_slave->ops.disable)
-		dpu_enc->cur_slave->ops.disable(dpu_enc->cur_slave);
-
-	if (dpu_enc->cur_master && dpu_enc->cur_master->ops.disable)
+	if (dpu_enc->cur_master && dpu_enc->cur_slave &&
+	    dpu_enc->cur_master->intf_mode == INTF_MODE_VIDEO &&
+	    dpu_enc->cur_slave->intf_mode == INTF_MODE_VIDEO &&
+	    dpu_enc->cur_slave->hw_ctl == dpu_enc->cur_master->hw_ctl &&
+	    dpu_enc->cur_master->hw_ctl->ops.remove_intf) {
 		dpu_enc->cur_master->ops.disable(dpu_enc->cur_master);
+		dpu_encoder_handoff_video_slave(dpu_enc->cur_master, dpu_enc->cur_slave);
+		dpu_enc->cur_slave->ops.disable(dpu_enc->cur_slave);
+	} else {
+		if (dpu_enc->cur_slave && dpu_enc->cur_slave->ops.disable)
+			dpu_enc->cur_slave->ops.disable(dpu_enc->cur_slave);
 
+		if (dpu_enc->cur_master && dpu_enc->cur_master->ops.disable)
+			dpu_enc->cur_master->ops.disable(dpu_enc->cur_master);
+	}
+
+	/*
+	 * Wait for the slave's stop to latch before resetting either datapath.
+	 * In particular, do not reset a shared CTL from the master's disable
+	 * before checking the slave: it may still be scanning the last frame.
+	 */
+	if (dpu_enc->cur_slave && dpu_enc->cur_master &&
+	    dpu_enc->cur_slave->intf_mode == INTF_MODE_VIDEO) {
+		struct dpu_encoder_phys *slave = dpu_enc->cur_slave;
+		struct dpu_hw_intf_status status = { 0 };
+		unsigned int polls = 0;
+
+		/* The slave latches its disable at its own frame boundary. */
+		while (slave->hw_intf && slave->hw_intf->ops.get_status) {
+			slave->hw_intf->ops.get_status(slave->hw_intf, &status);
+			if (!status.is_en || polls++ >= 40)
+				break;
+			usleep_range(1000, 1500);
+		}
+		if (status.is_en)
+			DPU_ERROR("enc%d slave intf:%d still enabled before cleanup\n",
+				  drm_enc->base.id, slave->hw_intf->idx - INTF_0);
+		/* A shared CTL is cleaned up once, through the master below. */
+		if (slave->hw_ctl != dpu_enc->cur_master->hw_ctl)
+			dpu_encoder_helper_phys_cleanup(slave);
+	}
+
+	if (dpu_enc->cur_master && dpu_enc->cur_master->intf_mode == INTF_MODE_VIDEO)
+		dpu_encoder_helper_phys_cleanup(dpu_enc->cur_master);
 
 	/* after phys waits for frame-done, should be no more frames pending */
 	if (atomic_xchg(&dpu_enc->frame_done_timeout_ms, 0)) {
@@ -1801,6 +1880,18 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 		ctl = phys->hw_ctl;
 
 		/*
+		 * Bonded video interfaces can share one active CTL. Its pending
+		 * mask already includes both interfaces, and only the master
+		 * receives the vblank that completes this kickoff. Flushing the
+		 * slave again races the same CTL and leaves its count unretired.
+		 */
+		if (phys->intf_mode == INTF_MODE_VIDEO &&
+		    phys->split_role == ENC_ROLE_SLAVE &&
+		    dpu_enc->cur_master &&
+		    ctl == dpu_enc->cur_master->hw_ctl)
+			continue;
+
+		/*
 		 * This is cleared in frame_done worker, which isn't invoked
 		 * for async commits. So don't set this for async, since it'll
 		 * roll over to the next commit.
@@ -1962,27 +2053,36 @@ int dpu_encoder_vsync_time(struct drm_encoder *drm_enc, ktime_t *wakeup_time)
 
 static u32
 dpu_encoder_dsc_initial_line_calc(struct drm_dsc_config *dsc,
-				  u32 enc_ip_width)
+				  u32 enc_ip_width, u32 dsc_common_mode)
 {
-	int ssm_delay, total_pixels, soft_slice_per_enc;
-
-	soft_slice_per_enc = enc_ip_width / dsc->slice_width;
-
 	/*
-	 * minimum number of initial line pixels is a sum of:
-	 * 1. sub-stream multiplexer delay (83 groups for 8bpc,
-	 *    91 for 10 bpc) * 3
-	 * 2. for two soft slice cases, add extra sub-stream multiplexer * 3
-	 * 3. the initial xmit delay
-	 * 4. total pipeline delay through the "lock step" of encoder (47)
-	 * 5. 6 additional pixels as the output of the rate buffer is
-	 *    48 bits wide
+	 * Latency model of the DSC 1.2 encoder core (rtl_max_bpc 10, 64-bit
+	 * output data path, pipeline latency 28), as used by the vendor
+	 * driver. The simpler estimate this replaces undercounts the output
+	 * buffer and multi-slice latency and gives one line too few for
+	 * e.g. 10 bpc, 8 bpp, two 800 pixel soft slices per encoder.
 	 */
-	ssm_delay = ((dsc->bits_per_component < 10) ? 84 : 92);
-	total_pixels = ssm_delay * 3 + dsc->initial_xmit_delay + 47;
-	if (soft_slice_per_enc > 1)
-		total_pixels += (ssm_delay * 3);
-	return DIV_ROUND_UP(total_pixels, dsc->slice_width);
+	const int max_ssm_delay = 4 * (10 + 1) + 48 - 1;
+	const int ob_data_width = 64;
+	int soft_slice_per_enc = enc_ip_width / dsc->slice_width;
+	int mux_word_size = dsc->bits_per_component >= 12 ? 64 : 48;
+	int bpp = drm_dsc_get_bpp_int(dsc);
+	int chunk_bits = 8 * dsc->slice_chunk_size;
+	int base_hs_latency, extra_bits;
+
+	base_hs_latency = dsc->initial_xmit_delay +
+		28 + 3 * (max_ssm_delay + 2) * soft_slice_per_enc +
+		DIV_ROUND_UP(9 * ob_data_width + mux_word_size, bpp) + 1;
+
+	if (((dsc_common_mode & DSC_MODE_SPLIT_PANEL) &&
+	     (dsc_common_mode & DSC_MODE_MULTIPLEX)) ||
+	    (soft_slice_per_enc > 1 && ob_data_width > bpp))
+		extra_bits = chunk_bits;
+	else
+		extra_bits = ((ob_data_width - bpp) * chunk_bits) >> 6;
+
+	return DIV_ROUND_UP(base_hs_latency + DIV_ROUND_UP(extra_bits, bpp),
+			    dsc->slice_width);
 }
 
 static void dpu_encoder_dsc_pipe_cfg(struct dpu_hw_ctl *ctl,
@@ -2050,7 +2150,8 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 	intf_ip_w = this_frame_slices * dsc->slice_width;
 
 	enc_ip_w = intf_ip_w / num_dsc;
-	initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
+	initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w,
+							  dsc_common_mode);
 
 	for (i = 0; i < num_dsc; i++)
 		dpu_encoder_dsc_pipe_cfg(ctl, hw_dsc[i], hw_pp[i],
@@ -2248,11 +2349,7 @@ static void dpu_encoder_unprep_dsc(struct dpu_encoder_virt *dpu_enc)
 	}
 }
 
-/**
- * dpu_encoder_helper_phys_cleanup - helper to cleanup dpu pipeline
- * @phys_enc: Pointer to physical encoder structure
- */
-void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
+static void dpu_encoder_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 {
 	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
 	struct dpu_hw_intf_cfg intf_cfg = { 0 };
@@ -2261,15 +2358,6 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 
 	dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
 
-	ctl->ops.reset(ctl);
-
-	dpu_encoder_helper_reset_mixers(phys_enc);
-
-	/*
-	 * TODO: move the once-only operation like CTL flush/trigger
-	 * into dpu_encoder_virt_disable() and all operations which need
-	 * to be done per phys encoder into the phys_disable() op.
-	 */
 	if (phys_enc->hw_wb) {
 		/* disable the PP block */
 		if (phys_enc->hw_wb->ops.bind_pingpong_blk)
@@ -2336,6 +2424,33 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 
 	if (ctl->ops.reset_intf_cfg)
 		ctl->ops.reset_intf_cfg(ctl, &intf_cfg);
+}
+
+/**
+ * dpu_encoder_helper_phys_cleanup - helper to cleanup dpu pipeline
+ * @phys_enc: Pointer to physical encoder structure
+ */
+void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
+	struct dpu_encoder_phys *slave = dpu_enc->cur_slave;
+	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
+
+	ctl->ops.reset(ctl);
+	dpu_encoder_helper_reset_mixers(phys_enc);
+
+	/*
+	 * Both video timing engines have stopped. Remove every interface on
+	 * the shared CTL before flushing the empty path. The earlier master
+	 * handoff retained the pixel resources for the slave's final frame;
+	 * they can now be unbound without restarting an incomplete path.
+	 */
+	if (phys_enc == dpu_enc->cur_master && slave &&
+	    phys_enc->intf_mode == INTF_MODE_VIDEO &&
+	    slave->intf_mode == INTF_MODE_VIDEO && slave->hw_ctl == ctl)
+		dpu_encoder_phys_cleanup(slave);
+
+	dpu_encoder_phys_cleanup(phys_enc);
 
 	ctl->ops.trigger_flush(ctl);
 	ctl->ops.trigger_start(ctl);
