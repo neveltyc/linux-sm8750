@@ -306,7 +306,7 @@ static int aw88261_dev_get_vcalk(struct aw_device *aw_dev, int16_t *vcalk)
 
 	reg_vcalk = (reg_vcalk >> AW88261_VCALK_SHIFT) & (reg_vcalkl >> AW88261_VCALKL_SHIFT);
 
-	if (reg_vcalk & AW88261_EF_VSN_GESLP_SIGN_MASK)
+	if (reg_vcalk & ~AW88261_EF_VSN_GESLP_SIGN_MASK)
 		reg_vcalk = reg_vcalk | (~AW88261_EF_VSN_GESLP_NEG);
 	*vcalk = (int16_t)reg_vcalk;
 
@@ -790,7 +790,7 @@ static int aw88261_set_tdm_slot(struct snd_soc_dai *dai,
 {
 	struct snd_soc_component *component = dai->component;
 	struct aw88261 *aw88261 = snd_soc_component_get_drvdata(component);
-	int chan;
+	unsigned int slot_num, bck;
 
 	switch (slots) {
 	case 0:
@@ -802,22 +802,22 @@ static int aw88261_set_tdm_slot(struct snd_soc_dai *dai,
 		aw88261->rxr_slotvld_mask = 1 << AW88261_I2S_RXR_SLOTVLD_START_BIT;
 		return 0;
 	case 1:
-		aw88261->slot_num_value = AW88261_SLOT_NUM_TDM1S_VALUE;
+		slot_num = AW88261_SLOT_NUM_TDM1S_VALUE;
 		break;
 	case 2:
-		aw88261->slot_num_value = AW88261_SLOT_NUM_TDM2S_VALUE;
+		slot_num = AW88261_SLOT_NUM_TDM2S_VALUE;
 		break;
 	case 4:
-		aw88261->slot_num_value = AW88261_SLOT_NUM_TDM4S_VALUE;
+		slot_num = AW88261_SLOT_NUM_TDM4S_VALUE;
 		break;
 	case 6:
-		aw88261->slot_num_value = AW88261_SLOT_NUM_TDM6S_VALUE;
+		slot_num = AW88261_SLOT_NUM_TDM6S_VALUE;
 		break;
 	case 8:
-		aw88261->slot_num_value = AW88261_SLOT_NUM_TDM8S_VALUE;
+		slot_num = AW88261_SLOT_NUM_TDM8S_VALUE;
 		break;
 	case 16:
-		aw88261->slot_num_value = AW88261_SLOT_NUM_TDM16S_VALUE;
+		slot_num = AW88261_SLOT_NUM_TDM16S_VALUE;
 		break;
 	default:
 		dev_err(aw88261->aw_pa->dev, "unsupported slot count %d\n", slots);
@@ -826,14 +826,14 @@ static int aw88261_set_tdm_slot(struct snd_soc_dai *dai,
 
 	switch (slot_width) {
 	case 16:
-		aw88261->tdm_bck_value = AW88261_I2SBCK_32FS_VALUE;
+		bck = AW88261_I2SBCK_32FS_VALUE;
 		break;
 	case 20:
 	case 24:
-		aw88261->tdm_bck_value = AW88261_I2SBCK_48FS_VALUE;
+		bck = AW88261_I2SBCK_48FS_VALUE;
 		break;
 	case 32:
-		aw88261->tdm_bck_value = AW88261_I2SBCK_64FS_VALUE;
+		bck = AW88261_I2SBCK_64FS_VALUE;
 		break;
 	default:
 		dev_err(aw88261->aw_pa->dev, "unsupported slot width %d\n",
@@ -841,26 +841,40 @@ static int aw88261_set_tdm_slot(struct snd_soc_dai *dai,
 		return -EINVAL;
 	}
 
-	if (tx_mask != 0) {
-		if ((chan = __ffs(tx_mask)) > 16)
-			return -EINVAL;
+	if (((tx_mask | rx_mask) & ~GENMASK(slots - 1, 0)) ||
+	    hweight32(tx_mask) > 1 || hweight32(rx_mask) > 2)
+		return -EINVAL;
 
-		aw88261->tx_slotvld_mask = chan << AW88261_I2S_TX_SLOTVLD_START_BIT;
+	aw88261->slot_num_value = slot_num;
+	aw88261->tdm_bck_value = bck;
+
+	if (tx_mask)
+		aw88261->tx_slotvld_mask = __ffs(tx_mask) << AW88261_I2S_TX_SLOTVLD_START_BIT;
+
+	if (rx_mask) {
+		aw88261->rxl_slotvld_mask = __ffs(rx_mask) << AW88261_I2S_RXL_SLOTVLD_START_BIT;
+		/* Mono must select the same slot on both input paths. */
+		aw88261->rxr_slotvld_mask = (fls(rx_mask) - 1) << AW88261_I2S_RXR_SLOTVLD_START_BIT;
 	}
 
-	if (rx_mask != 0) {
-		if ((chan = __ffs(rx_mask)) > 16)
-			return -EINVAL;
+	return 0;
+}
 
-		aw88261->rxl_slotvld_mask = chan << AW88261_I2S_RXL_SLOTVLD_START_BIT;
-	}
+/*
+ * The PLL lock check in aw88261_dev_start() needs BCK to be running, which
+ * some CPU DAIs only provide once they have been triggered. Start the
+ * amplifier when the stream is unmuted at trigger time, after the CPU DAI.
+ */
+static int aw88261_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
+{
+	struct aw88261 *aw88261 = snd_soc_component_get_drvdata(dai->component);
 
-	if ((rx_mask & ~BIT(chan)) != 0) {
-		if ((chan = __ffs(rx_mask & ~BIT(chan))) > 16)
-			return -EINVAL;
-
-		aw88261->rxr_slotvld_mask = chan << AW88261_I2S_RXR_SLOTVLD_START_BIT;
-	}
+	mutex_lock(&aw88261->lock);
+	if (mute)
+		aw88261_dev_stop(aw88261->aw_pa);
+	else
+		aw88261_start(aw88261);
+	mutex_unlock(&aw88261->lock);
 
 	return 0;
 }
@@ -869,6 +883,9 @@ static const struct snd_soc_dai_ops aw88261_dai_ops = {
 	.set_fmt = aw88261_set_fmt,
 	.hw_params = aw88261_hw_params,
 	.set_tdm_slot = aw88261_set_tdm_slot,
+	.mute_stream = aw88261_mute_stream,
+	.no_capture_mute = 1,
+	.mute_unmute_on_trigger = true,
 };
 
 static struct snd_soc_dai_driver aw88261_dai[] = {
@@ -1030,32 +1047,9 @@ static const struct snd_kcontrol_new aw88261_controls[] = {
 		aw88261_profile_get, aw88261_profile_set),
 };
 
-static int aw88261_playback_event(struct snd_soc_dapm_widget *w,
-				struct snd_kcontrol *k, int event)
-{
-	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
-	struct aw88261 *aw88261 = snd_soc_component_get_drvdata(component);
-
-	guard(mutex)(&aw88261->lock);
-	switch (event) {
-	case SND_SOC_DAPM_PRE_PMU:
-		aw88261_start(aw88261);
-		break;
-	case SND_SOC_DAPM_POST_PMD:
-		aw88261_dev_stop(aw88261->aw_pa);
-		break;
-	default:
-		break;
-	}
-
-	return 0;
-}
-
 static const struct snd_soc_dapm_widget aw88261_dapm_widgets[] = {
 	 /* playback */
-	SND_SOC_DAPM_AIF_IN_E("AIF_RX", "Speaker_Playback", 0, 0, 0, 0,
-					aw88261_playback_event,
-					SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_AIF_IN("AIF_RX", "Speaker_Playback", 0, 0, 0, 0),
 	SND_SOC_DAPM_OUTPUT("DAC Output"),
 
 	/* capture */

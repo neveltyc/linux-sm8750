@@ -14,9 +14,13 @@ struct qcom_snd_tdm_slot_cfg {
 	unsigned int rx_mask;
 	unsigned int slots;
 	unsigned int slot_width;
+	bool bclk_inverted;
 };
 
 int qcom_snd_parse_of(struct snd_soc_card *card);
+int qcom_snd_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+			      struct snd_pcm_hw_params *params);
+/* codec_cfg contains one entry per dai_link codec, in the same order. */
 int qcom_snd_get_dai_tdm_slots(struct snd_soc_pcm_runtime *rtd,
 			       struct qcom_snd_tdm_slot_cfg *cpu_cfg,
 			       struct qcom_snd_tdm_slot_cfg *codec_cfg);

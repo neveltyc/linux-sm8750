@@ -27,7 +27,19 @@ struct apm_graph_mgmt_cmd {
 
 #define APM_GRAPH_MGMT_PSIZE(p, n) ALIGN(struct_size(p, sub_graph_id_list, n), 8)
 
+/* AudioReach AR_ENOTEXIST, returned before the APM service is registered. */
+#define APM_STATE_SERVICE_NOT_FOUND 19
+
 static struct q6apm *g_apm;
+static DEFINE_MUTEX(g_apm_lock);
+
+static void q6apm_clear_global(struct q6apm *apm)
+{
+	mutex_lock(&g_apm_lock);
+	if (g_apm == apm)
+		g_apm = NULL;
+	mutex_unlock(&g_apm_lock);
+}
 
 int q6apm_send_cmd_sync(struct q6apm *apm, const struct gpr_pkt *pkt,
 			uint32_t rsp_opcode)
@@ -142,22 +154,48 @@ static void q6apm_put_audioreach_graph(struct kref *ref)
 
 static int q6apm_get_apm_state(struct q6apm *apm)
 {
-	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(0,
-								APM_CMD_GET_SPF_STATE, 0);
+	int ret;
+	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_pkt(0,
+			APM_CMD_GET_SPF_STATE, 0, apm->gdev->svc.id);
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
-	q6apm_send_cmd_sync(apm, pkt, APM_CMD_RSP_GET_SPF_STATE);
+	ret = q6apm_send_cmd_sync(apm, pkt, APM_CMD_RSP_GET_SPF_STATE);
+	if (ret < 0)
+		return ret;
 
 	return apm->state;
 }
 
 bool q6apm_is_adsp_ready(void)
 {
-	if (g_apm)
-		return q6apm_get_apm_state(g_apm);
+	struct device *dev, *parent;
+	bool ready = false;
 
-	return false;
+	/* A DSP restart removes the APM device. Keep it alive for the whole
+	 * query, including the synchronous command's wait for a reply. */
+	mutex_lock(&g_apm_lock);
+	if (!g_apm)
+		goto out;
+
+	dev = g_apm->dev;
+	parent = dev->parent;
+	/* Synchronous child probes run before GLINK advertises receive intents.
+	 * Do not wait for a parent probe which is waiting for this child.
+	 */
+	if (!device_trylock(parent))
+		goto out;
+	if (!device_trylock(dev))
+		goto unlock_parent;
+	if (device_is_bound(parent) && device_is_bound(dev))
+		ready = q6apm_get_apm_state(g_apm) > 0;
+	device_unlock(dev);
+unlock_parent:
+	device_unlock(parent);
+out:
+	mutex_unlock(&g_apm_lock);
+
+	return ready;
 }
 EXPORT_SYMBOL_GPL(q6apm_is_adsp_ready);
 
@@ -898,26 +936,31 @@ static int apm_probe(gpr_device_t *gdev)
 	idr_init(&apm->modules_idr);
 
 	dev_set_drvdata(dev, apm);
-	g_apm = apm;
-
-	q6apm_get_apm_state(apm);
-
+	/* A synchronous child probe can precede the RPMSG receive intents.
+	 * q6apm_is_adsp_ready() waits for the bound transport before querying.
+	 */
 	ret = snd_soc_register_component(dev, &q6apm_audio_component, NULL, 0);
 	if (ret < 0) {
 		dev_err(dev, "failed to register q6apm: %d\n", ret);
 		return ret;
 	}
 
+	mutex_lock(&g_apm_lock);
+	g_apm = apm;
+	mutex_unlock(&g_apm_lock);
+
 	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
-	if (ret)
+	if (ret) {
+		q6apm_clear_global(apm);
 		snd_soc_unregister_component(dev);
+	}
 
 	return ret;
 }
 
 static void apm_remove(gpr_device_t *gdev)
 {
-	g_apm = NULL;
+	q6apm_clear_global(dev_get_drvdata(&gdev->dev));
 	of_platform_depopulate(&gdev->dev);
 	snd_soc_unregister_component(&gdev->dev);
 }
@@ -949,6 +992,8 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 
 	switch (hdr->opcode) {
 	case APM_CMD_RSP_GET_SPF_STATE:
+		if (data->payload_size < sizeof(u32))
+			return -EINVAL;
 		apm->result.opcode = hdr->opcode;
 		apm->result.status = 0;
 		/* First word of result it state */
@@ -956,7 +1001,17 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 		wake_up(&apm->wait);
 		break;
 	case GPR_BASIC_RSP_RESULT:
+		if (data->payload_size < sizeof(*result))
+			return -EINVAL;
 		switch (result->opcode) {
+		case APM_CMD_GET_SPF_STATE:
+			apm->state = 0;
+			apm->result = *result;
+			/* A missing service is not ready. The probing caller defers. */
+			if (result->status == APM_STATE_SERVICE_NOT_FOUND)
+				apm->result.status = 0;
+			wake_up(&apm->wait);
+			break;
 		case APM_CMD_SHARED_MEM_MAP_REGIONS:
 		case APM_CMD_GRAPH_START:
 		case APM_CMD_GRAPH_OPEN:
