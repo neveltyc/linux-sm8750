@@ -2292,7 +2292,8 @@ bool ath12k_core_quiesce_for_remove(struct ath12k_base *ab)
 	set_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags);
 	if (ab->qmi.ab)
 		flush_work(&ab->qmi.event_work);
-	cancel_work_sync(&ab->reset_work);
+	/* An MHI callback may already have passed the unregister check. */
+	disable_work_sync(&ab->reset_work);
 	cancel_work_sync(&ab->dump_work);
 	cancel_work_sync(&ab->restart_work);
 
