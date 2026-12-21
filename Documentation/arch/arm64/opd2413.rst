@@ -4,7 +4,7 @@ OnePlus Pad 2 Pro (Erhai)
 =========================
 
 This branch targets the OnePlus Pad 2 Pro (model OPD2413, codename
-Erhai). It starts at Linux v7.4. Board bring-up is pending.
+Erhai). It starts at Linux v7.4.
 
 Reference hardware
 ------------------
@@ -16,6 +16,20 @@ Reference hardware
 * Input: Novatek NT36536 touchscreen and pen, detachable Pogo keyboard
   with touchpad
 * Wireless: Qualcomm WCN7860 (Wi-Fi 7 over PCIe, Bluetooth over UART)
+
+Hardware validation
+-------------------
+
+The 16 GiB model booted Linux 7.4 from a temporary boot image with
+matching modules and BTF enabled. Testing covered the internal display,
+touch and keyboard input, UFS, Wi-Fi, GPU rendering, DSP inference and
+an RTC wake from suspend-to-idle. External display hotplug and a full
+virtual machine boot remain untested on this revision.
+
+Use ``qcom/sm8750-erhai-opd2413-16g.dtb`` only on hardware with the
+matching memory reservations. The generic Erhai tree has a different
+reserved memory layout. The kernel and DTB require board-specific
+boot packaging and matching firmware.
 
 Acknowledgements
 ----------------
