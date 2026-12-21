@@ -542,7 +542,10 @@ static int dpu_encoder_phys_vid_wait_for_commit_done(
 		(hw_ctl->ops.get_flush_register(hw_ctl) == 0),
 		msecs_to_jiffies(50));
 	if (ret <= 0) {
-		DPU_ERROR("vblank timeout: %x\n", hw_ctl->ops.get_flush_register(hw_ctl));
+		DPU_ERROR("vblank timeout: ctl=%d intf=%d flush=%x pending=%x\n",
+			  hw_ctl->idx, phys_enc->hw_intf->idx,
+			  hw_ctl->ops.get_flush_register(hw_ctl),
+			  hw_ctl->ops.get_pending_flush(hw_ctl));
 		return -ETIMEDOUT;
 	}
 
@@ -568,11 +571,15 @@ static void dpu_encoder_phys_vid_prepare_for_kickoff(
 	 */
 	rc = ctl->ops.wait_reset_status(ctl);
 	if (rc) {
+		/*
+		 * Keep the vsync registration: dropping it here bypasses the
+		 * vblank refcount, and once the count and the registration
+		 * disagree the IRQ is never enabled again, so every later
+		 * commit times out even after the CTL recovers.
+		 */
 		DPU_ERROR_VIDENC(phys_enc, "ctl %d reset failure: %d\n",
 				ctl->idx, rc);
 		msm_disp_snapshot_state(drm_enc->dev);
-		dpu_core_irq_unregister_callback(phys_enc->dpu_kms,
-				phys_enc->irq[INTR_IDX_VSYNC]);
 	}
 }
 
@@ -606,6 +613,16 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 	if (dpu_encoder_phys_vid_is_master(phys_enc))
 		dpu_encoder_phys_inc_pending(phys_enc);
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+
+	/*
+	 * The virtual encoder cleans up the datapaths after both timing
+	 * engines have stopped, resetting and flushing a shared CTL once.
+	 * Only the master receives the vblank used to wait for the last frame.
+	 */
+	if (!dpu_encoder_phys_vid_is_master(phys_enc)) {
+		phys_enc->enable_state = DPU_ENC_DISABLED;
+		return;
+	}
 
 	/*
 	 * Wait for a vsync so we know the ENABLE=0 latched before
@@ -645,7 +662,6 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 		}
 	}
 
-	dpu_encoder_helper_phys_cleanup(phys_enc);
 	phys_enc->enable_state = DPU_ENC_DISABLED;
 }
 

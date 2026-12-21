@@ -27,6 +27,7 @@
 #define   CTL_START                     0x01C
 #define   CTL_PREPARE                   0x0d0
 #define   CTL_SW_RESET                  0x030
+#define   CTL_SW_RESET_OVERRIDE         0x060
 #define   CTL_LAYER_EXTN_OFFSET         0x40
 #define   CTL_MERGE_3D_ACTIVE           0x0E4
 #define   CTL_DSC_ACTIVE                0x0E8
@@ -432,16 +433,43 @@ static u32 dpu_hw_ctl_poll_reset_status(struct dpu_hw_ctl *ctx, u32 timeout_us)
 	return status;
 }
 
+/*
+ * A CTL soft reset can stay pending forever when the pipeline it waits on is
+ * no longer clocked or is held by a hardware sequencer (the CESTA SCC on
+ * newer DPUs), and a CTL left with CTL_SW_RESET set never flushes again.  The
+ * downstream driver's way out is to force every component of the CTL into
+ * reset through the override and then release it, which clears the pending
+ * soft reset immediately.  The release has to be a separate write after a
+ * short hold: a back-to-back assert and release is ignored.
+ */
+static int dpu_hw_ctl_force_reset(struct dpu_hw_ctl *ctx)
+{
+	struct dpu_hw_blk_reg_map *c = &ctx->hw;
+
+	DPU_REG_WRITE(c, CTL_SW_RESET_OVERRIDE, 0x1);
+	usleep_range(100, 200);
+	DPU_REG_WRITE(c, CTL_SW_RESET_OVERRIDE, 0x0);
+	if (dpu_hw_ctl_poll_reset_status(ctx, DPU_REG_RESET_TIMEOUT_US)) {
+		pr_err("ctl:%d forced reset still pending (sw_reset=%x)\n",
+		       ctx->idx, DPU_REG_READ(c, CTL_SW_RESET));
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 static int dpu_hw_ctl_reset_control(struct dpu_hw_ctl *ctx)
 {
 	struct dpu_hw_blk_reg_map *c = &ctx->hw;
 
 	pr_debug("issuing hw ctl reset for ctl:%d\n", ctx->idx);
 	DPU_REG_WRITE(c, CTL_SW_RESET, 0x1);
-	if (dpu_hw_ctl_poll_reset_status(ctx, DPU_REG_RESET_TIMEOUT_US))
-		return -EINVAL;
+	if (!dpu_hw_ctl_poll_reset_status(ctx, DPU_REG_RESET_TIMEOUT_US))
+		return 0;
 
-	return 0;
+	pr_debug("ctl:%d soft reset did not complete, forcing\n", ctx->idx);
+
+	return dpu_hw_ctl_force_reset(ctx);
 }
 
 static int dpu_hw_ctl_wait_reset_status(struct dpu_hw_ctl *ctx)
@@ -455,12 +483,17 @@ static int dpu_hw_ctl_wait_reset_status(struct dpu_hw_ctl *ctx)
 		return 0;
 
 	pr_debug("hw ctl reset is set for ctl:%d\n", ctx->idx);
-	if (dpu_hw_ctl_poll_reset_status(ctx, DPU_REG_RESET_TIMEOUT_US)) {
-		pr_err("hw recovery is not complete for ctl:%d\n", ctx->idx);
-		return -EINVAL;
-	}
+	if (!dpu_hw_ctl_poll_reset_status(ctx, DPU_REG_RESET_TIMEOUT_US))
+		return 0;
 
-	return 0;
+	/*
+	 * A hardware-initiated reset gets stuck for the same reason a
+	 * driver-initiated one does, and the frame that is about to be
+	 * kicked off needs the CTL back either way.
+	 */
+	pr_debug("hw recovery is not complete for ctl:%d, forcing\n", ctx->idx);
+
+	return dpu_hw_ctl_force_reset(ctx);
 }
 
 static void dpu_hw_ctl_clear_all_blendstages(struct dpu_hw_ctl *ctx)
@@ -657,12 +690,25 @@ static void dpu_hw_ctl_intf_cfg(struct dpu_hw_ctl *ctx,
 	DPU_REG_WRITE(c, CTL_TOP, intf_cfg);
 }
 
+/* Remove only the interface route, keeping its pixel datapath intact. */
+static void dpu_hw_ctl_remove_intf(struct dpu_hw_ctl *ctx, enum dpu_intf intf)
+{
+	struct dpu_hw_blk_reg_map *c = &ctx->hw;
+	u32 intf_active = DPU_REG_READ(c, CTL_INTF_ACTIVE);
+	u32 intf_master = DPU_REG_READ(c, CTL_INTF_MASTER);
+
+	intf_active &= ~BIT(intf - INTF_0);
+	DPU_REG_WRITE(c, CTL_INTF_ACTIVE, intf_active);
+	if (intf_master == BIT(intf - INTF_0)) {
+		DPU_DEBUG_DRIVER("Unsetting INTF_%d master\n", intf - INTF_0);
+		DPU_REG_WRITE(c, CTL_INTF_MASTER, 0);
+	}
+}
+
 static void dpu_hw_ctl_reset_intf_cfg_v1(struct dpu_hw_ctl *ctx,
 		struct dpu_hw_intf_cfg *cfg)
 {
 	struct dpu_hw_blk_reg_map *c = &ctx->hw;
-	u32 intf_active = 0;
-	u32 intf_master = 0;
 	u32 wb_active = 0;
 	u32 cwb_active = 0;
 	u32 merge3d_active = 0;
@@ -696,19 +742,8 @@ static void dpu_hw_ctl_reset_intf_cfg_v1(struct dpu_hw_ctl *ctx,
 	if (ctx->ops.set_active_pipes)
 		ctx->ops.set_active_pipes(ctx, NULL);
 
-	if (cfg->intf) {
-		intf_active = DPU_REG_READ(c, CTL_INTF_ACTIVE);
-		intf_active &= ~BIT(cfg->intf - INTF_0);
-		DPU_REG_WRITE(c, CTL_INTF_ACTIVE, intf_active);
-
-		intf_master = DPU_REG_READ(c, CTL_INTF_MASTER);
-
-		/* Unset this intf as master, if it is the current master */
-		if (intf_master == BIT(cfg->intf - INTF_0)) {
-			DPU_DEBUG_DRIVER("Unsetting INTF_%d master\n", cfg->intf - INTF_0);
-			DPU_REG_WRITE(c, CTL_INTF_MASTER, 0);
-		}
-	}
+	if (cfg->intf)
+		dpu_hw_ctl_remove_intf(ctx, cfg->intf);
 
 	if (cfg->cwb) {
 		cwb_active = DPU_REG_READ(c, CTL_CWB_ACTIVE);
@@ -819,6 +854,7 @@ struct dpu_hw_ctl *dpu_hw_ctl_init(struct drm_device *dev,
 		c->ops.trigger_flush = dpu_hw_ctl_trigger_flush_v1;
 		c->ops.setup_intf_cfg = dpu_hw_ctl_intf_cfg_v1;
 		c->ops.reset_intf_cfg = dpu_hw_ctl_reset_intf_cfg_v1;
+		c->ops.remove_intf = dpu_hw_ctl_remove_intf;
 		c->ops.update_pending_flush_intf =
 			dpu_hw_ctl_update_pending_flush_intf_v1;
 
